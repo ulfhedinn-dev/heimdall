@@ -33,6 +33,15 @@ var (
 
 func init() {
 	metrics.Registry.MustRegister(scansTotal, scanDuration, alertsTotal, imageVulnerabilities)
+	// Export every result at 0 from startup. A series that first appears at 1
+	// has no increase() in Prometheus, so alerts on the first scan error or
+	// failed Slack post would otherwise stay silent.
+	for _, result := range []string{"success", "error"} {
+		scansTotal.WithLabelValues(result)
+	}
+	for _, result := range []string{"sent", "error"} {
+		alertsTotal.WithLabelValues(result)
+	}
 }
 
 // recordFindings publishes per-severity counts for the inventory's latest scan.
