@@ -225,7 +225,7 @@ make helm-lint
 
 ### Releases: continuous delivery
 
-Every push runs CI (GitHub Actions): lint, unit tests, a generated-code check, Helm lint and the kind end-to-end test.
+Every pull request runs CI (GitHub Actions): lint, unit tests, a generated-code check, Helm lint and the kind end-to-end test. Pushes to `main`, `release/**` and `hotfix/**` and version tags run it too.
 
 **Every merge to `main` that passes CI is released.** The version comes from the [Conventional Commits](https://www.conventionalcommits.org/) since the last tag ([`hack/next-version.sh`](hack/next-version.sh)). With squash merges, use the PR title:
 
@@ -237,9 +237,23 @@ Every push runs CI (GitHub Actions): lint, unit tests, a generated-code check, H
 
 A release builds and pushes `ghcr.io/ulfhedinn-dev/heimdall:X.Y.Z` (plus `X.Y`, `latest` and `sha-…`) for `linux/amd64` and `linux/arm64`. It also pushes the chart, versioned `X.Y.Z`, to `oci://ghcr.io/ulfhedinn-dev/charts/heimdall`, tags the commit `vX.Y.Z` and creates a GitHub release. Nobody edits versions by hand.
 
-The same image tags and chart are then copied to the owner's Zot registry (`registry.ulfhedinn.net/heimdall`, `oci://registry.ulfhedinn.net/charts/heimdall`) by [`hack/mirror-to-zot.sh`](hack/mirror-to-zot.sh), which is what the highland cluster pulls. This needs the `ZOT_PUSH_PASSWORD` repository secret (Zot user `publisher`). Zot sits behind a Cloudflare tunnel that rejects request bodies over 100 MB, so layers are uploaded in 50 MB chunks. If this step fails, no tag or release is created; re-run the failed job.
+The same image tags and chart are then copied to the owner's Zot registry (`registry.ulfhedinn.net/heimdall`, `oci://registry.ulfhedinn.net/charts/heimdall`) by [`hack/mirror-to-zot.sh`](hack/mirror-to-zot.sh), which is what the highland cluster pulls. This needs the `ZOT_PUSH_PASSWORD` repository secret (Zot user `publisher`). Zot sits behind a Cloudflare tunnel that rejects request bodies over 100 MB, so layers are uploaded in 50 MB chunks. The `publisher` user can only write to the `heimdall` and `charts/heimdall` repositories (Zot `accessControl` in `k3s-cluster`, `infrastructure/registry/helmrelease-zot.yaml`).
 
 **Out-of-band / hotfix release:** branch from the release tag (`git switch -c hotfix/1.4.x v1.4.2`), fix, push, then push a tag `v1.4.3` on that branch. CI publishes that exact version.
+
+### Runbook
+
+**Rolling out to highland.** The cluster runs the chart version pinned in `k3s-cluster` (`infrastructure/heimdall/helmrelease.yaml`). Renovate opens a PR there for each new release; once it's reviewed and merged, Flux upgrades Heimdall. Nothing reaches the cluster without that PR.
+
+**Rolling back.** Open a `k3s-cluster` PR that sets the HelmRelease `version` back to the previous release (or revert the bump PR), and merge it after review. Flux then downgrades the release. Older versions stay in Zot (`regctl tag ls registry.ulfhedinn.net/heimdall`). The CRDs are part of the chart templates, so a rollback also restores the older CRD schema, and fields added by the newer version are dropped from stored objects the next time they're written. To roll back the code too, revert the commit on `main`; that releases a new patch version.
+
+**Zot copy failed after the GHCR push.** The `release` job stops before creating the tag and GitHub release, so the version isn't released. The image and chart may be on GHCR and partly on Zot, but nothing points at them.
+1. Check why it failed. A missing `ZOT_PUSH_PASSWORD` has its own error. HTTP 413 means a body went over the tunnel limit. 401/403 is a credential or `accessControl` problem; 5xx or timeouts mean Zot or the tunnel is down (check `https://registry.ulfhedinn.net/v2/`).
+2. Once it's fixed, re-run the failed `release` job. It re-pushes the chart, copies again (the copy is idempotent and verifies digests), then tags and releases.
+3. If something else was merged to `main` first, the next run computes the same version and publishes the newer commit under it. That's fine because the failed version was never tagged or used. Don't also re-run the old job, or the tag ends up on the older commit.
+4. If Zot stays down, the cluster keeps running the version it has. To copy by hand later, log in to both registries with `regctl` (Zot user `publisher`) and run `SRC=ghcr.io/ulfhedinn-dev DST=registry.ulfhedinn.net VERSION=X.Y.Z EXTRA_TAGS="X.Y latest" hack/mirror-to-zot.sh`, then re-run the job to create the tag and release.
+
+**Scanner stopped.** Prometheus on highland alerts when Heimdall hasn't completed a successful scan for longer than its rescan interval allows, when scans keep failing, or when its metrics endpoint disappears (rules in `k3s-cluster`). Check `kubectl -n heimdall logs deploy/heimdall`. Trivy DB download failures (network, or `mirror.gcr.io` throttling) and an `OOMKilled` pod on large images are the usual causes.
 
 ## Project layout
 
