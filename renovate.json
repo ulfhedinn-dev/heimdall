@@ -1,0 +1,53 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":semanticCommits"],
+  "enabledManagers": ["gomod", "dockerfile", "github-actions"],
+  "timezone": "America/Los_Angeles",
+  "schedule": ["every weekend"],
+  "minimumReleaseAge": "3 days",
+  "prConcurrentLimit": 10,
+  "prHourlyLimit": 0,
+  "labels": ["dependencies"],
+  "postUpdateOptions": ["gomodTidy"],
+  "vulnerabilityAlerts": {
+    "description": "Security fixes skip the weekend schedule and release-age wait",
+    "schedule": ["at any time"],
+    "minimumReleaseAge": null,
+    "labels": ["dependencies", "security"]
+  },
+  "packageRules": [
+    {
+      "description": "Patch updates auto-merge when CI passes. Every merge to main is released; the cluster only picks it up through a reviewed k3s-cluster PR.",
+      "matchUpdateTypes": ["patch", "digest"],
+      "automerge": true,
+      "automergeType": "pr"
+    },
+    {
+      "description": "Minor and major updates open a PR for review",
+      "matchUpdateTypes": ["minor", "major"],
+      "automerge": false
+    },
+    {
+      "description": "Trivy and its DB/library modules move together and need review: they change what the scanner reports",
+      "matchPackageNames": ["github.com/aquasecurity/**"],
+      "groupName": "trivy",
+      "automerge": false
+    },
+    {
+      "description": "Kubernetes client libraries move together",
+      "matchPackageNames": ["k8s.io/**", "sigs.k8s.io/**"],
+      "groupName": "kubernetes"
+    },
+    {
+      "description": "AWS SDK v2 modules move together",
+      "matchPackageNames": ["github.com/aws/aws-sdk-go-v2/**"],
+      "groupName": "aws-sdk-go-v2"
+    },
+    {
+      "description": "Keep the Go toolchain in go.mod and the golang build image in step",
+      "matchDatasources": ["golang-version", "docker"],
+      "matchPackageNames": ["go", "golang"],
+      "groupName": "go toolchain"
+    }
+  ]
+}

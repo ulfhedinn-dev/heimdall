@@ -1,20 +1,23 @@
 name: ci
 
-# Continuous delivery: every push runs the checks; a push to main that passes
-# them is released as the next version (from Conventional Commits, see
+# Continuous delivery: every pull request runs the checks; a push to main that
+# passes them is released as the next version (from Conventional Commits, see
 # hack/next-version.sh): multi-arch image + Helm chart on GHCR, a vX.Y.Z tag
 # and a GitHub release. The image and chart are also copied to the owner's Zot
 # registry (registry.ulfhedinn.net), which is what highland pulls. Pushing a
 # vX.Y.Z tag by hand (e.g. from a hotfix branch cut from an older tag)
 # publishes that version the same way.
 #
-# Checks run on branch pushes rather than pull_request events, so a PR from a
-# branch in this repo isn't tested twice; its status checks still show on the
-# PR because they're attached to the commit.
+# Checks run on pull_request events so that branch protection on main can
+# require lint, test, helm and e2e, including for Renovate and fork PRs. Pushes
+# only trigger a run on main (to release), on release/** and hotfix/** branches
+# (which are released by tag), and on version tags. Other branches are tested
+# once they have a PR.
 
 on:
+  pull_request:
   push:
-    branches: ["**"]
+    branches: [main, "release/**", "hotfix/**"]
     tags: ["v*.*.*"]
 
 permissions:
