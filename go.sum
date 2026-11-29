@@ -129,8 +129,8 @@ github.com/aquasecurity/trivy v0.76.2 h1:RYBcQklHCFOHg/sfYSfe8v4/W5H2rAZrP5THPWY
 github.com/aquasecurity/trivy v0.76.2/go.mod h1:idXTKDvv6offA0KQIDp/nVjXDU/eXIofezItXU5Ok8w=
 github.com/aquasecurity/trivy-checks v1.12.2-0.20261012053351-ac85645895ed h1:Xbjt/2tD9S177jE1DVGBS59uDMgeunwABk51V5a6alI=
 github.com/aquasecurity/trivy-checks v1.12.2-0.20261012053351-ac85645895ed/go.mod h1:yS945IM2wPjHf8SPXGctaBC9NdZEgUI9EUMIJLD/rcQ=
-github.com/aquasecurity/trivy-db v0.0.0-20261012084708-cbebf2ecd6df h1:i4nhZSJ8kL5fHz/ksCdLZQRxmAgHBHu7h8kUS4IqoG4=
-github.com/aquasecurity/trivy-db v0.0.0-20261012084708-cbebf2ecd6df/go.mod h1:iIEV2oGuZScvfyX2SMIn78iVMNnepgo0QuJJh/srgVI=
+github.com/aquasecurity/trivy-db v0.0.0-20261110091239-6748d2315661 h1:MM2BY0HJiDJ/p4HLHOi4InYBkUv18kmjf20A1HkPpCo=
+github.com/aquasecurity/trivy-db v0.0.0-20261110091239-6748d2315661/go.mod h1:iIEV2oGuZScvfyX2SMIn78iVMNnepgo0QuJJh/srgVI=
 github.com/aquasecurity/trivy-java-db v0.0.0-20240109071736-184bd7481d48 h1:JVgBIuIYbwG+ekC5lUHUpGJboPYiCcxiz06RCtz8neI=
 github.com/aquasecurity/trivy-java-db v0.0.0-20240109071736-184bd7481d48/go.mod h1:Ldya37FLi0e/5Cjq2T5Bty7cFkzUDwTcPeQua+2M8i8=
 github.com/arbovm/levenshtein v0.0.0-20160628152529-48b4e1c0c4d0 h1:jfIu9sQUG6Ig+0+Ap1h4unLjW6YQJpKZVmUzxsD4E/Q=
