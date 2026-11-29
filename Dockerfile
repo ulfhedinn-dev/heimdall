@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 
 FROM --platform=$BUILDPLATFORM golang:1.27 AS build
 WORKDIR /src
