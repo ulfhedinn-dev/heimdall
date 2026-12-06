@@ -25,7 +25,10 @@ fi
 if [[ "$(git rev-parse "$last^{commit}")" == "$(git rev-parse HEAD)" ]]; then
   exit 0
 fi
-if ! git diff --name-only "$last" HEAD | grep -qvE "$non_shipping"; then
+# Captured first, not piped: under pipefail, grep -q exiting early would SIGPIPE
+# git diff and read as "nothing ships". --no-renames lists both paths of a move.
+changed=$(git diff --name-only --no-renames "$last" HEAD)
+if [[ -z "$changed" ]] || ! grep -qvE "$non_shipping" <<<"$changed"; then
   exit 0
 fi
 
