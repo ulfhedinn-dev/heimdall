@@ -227,7 +227,7 @@ make helm-lint
 
 Every pull request runs CI (GitHub Actions): lint, unit tests, a generated-code check, Helm lint and the kind end-to-end test. Pushes to `main`, `release/**` and `hotfix/**` and version tags run it too.
 
-**Every merge to `main` that passes CI is released.** The version comes from the [Conventional Commits](https://www.conventionalcommits.org/) since the last tag ([`hack/next-version.sh`](hack/next-version.sh)). With squash merges, use the PR title:
+**Every merge to `main` that passes CI and changes what ships is released.** Merges that only touch docs (top-level `*.md`, `docs/`), CI and repo config (`.github/`, `renovate.json`, `.golangci.yml`, `.gitignore`, `LICENSE`), tests (`*_test.go`, `hack/e2e.sh`, `hack/smoke/`) or the release scripts (`hack/next-version.sh`, `hack/mirror-to-zot.sh`) don't cut a release: there is nothing new in the image or chart, and each release becomes a `k3s-cluster` PR to approve. The next release that does ship includes them. This is decided by changed paths, not by commit type, so a `chore(deps):` Dockerfile bump still releases. The version comes from the [Conventional Commits](https://www.conventionalcommits.org/) since the last tag ([`hack/next-version.sh`](hack/next-version.sh)). With squash merges, use the PR title:
 
 | Commit | Release |
 | --- | --- |
