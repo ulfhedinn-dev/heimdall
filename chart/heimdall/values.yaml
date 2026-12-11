@@ -117,5 +117,14 @@ trivy:
     size: 6Gi
     storageClass: ""
 
+gc:
+  # How long to retain inactive ImageInventory records before deletion.
+  # An inventory becomes inactive when no pod is running its image.
+  # Deletion cascades to the owned VulnerabilityReport.
+  # Set to "" or "0s" to disable GC entirely.
+  inactiveTTL: "168h"   # 7 days
+  # How often the GC sweep runs.
+  interval: "1h"
+
 # Install the CRDs as part of the chart. Set to false to manage them out of band.
 installCRDs: true

@@ -29,10 +29,15 @@ var (
 		Name: "heimdall_image_vulnerabilities",
 		Help: "Vulnerabilities found in the latest scan of each image, by severity.",
 	}, []string{"inventory", "image", "severity"})
+
+	gcDeletedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "heimdall_gc_deleted_total",
+		Help: "ImageInventory records deleted by the inactive GC sweep.",
+	})
 )
 
 func init() {
-	metrics.Registry.MustRegister(scansTotal, scanDuration, alertsTotal, imageVulnerabilities)
+	metrics.Registry.MustRegister(scansTotal, scanDuration, alertsTotal, imageVulnerabilities, gcDeletedTotal)
 	// Export every result at 0 from startup. A series that first appears at 1
 	// has no increase() in Prometheus, so alerts on the first scan error or
 	// failed Slack post would otherwise stay silent.
