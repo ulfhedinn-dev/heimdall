@@ -66,6 +66,10 @@ spec:
             {{- if .Values.leaderElection.enabled }}
             - --leader-elect=true
             {{- end }}
+            {{- if and .Values.gc.inactiveTTL (ne .Values.gc.inactiveTTL "0s") }}
+            - --inactive-ttl={{ .Values.gc.inactiveTTL }}
+            - --gc-interval={{ .Values.gc.interval }}
+            {{- end }}
           env:
             # The root filesystem is read-only; give libraries a writable home.
             - name: HOME

@@ -48,6 +48,9 @@ type config struct {
 	scanTimeout     time.Duration
 	scanCooldown    time.Duration
 
+	gcInactiveTTL time.Duration
+	gcInterval    time.Duration
+
 	slackWebhook string
 	minSeverity  string
 
@@ -69,6 +72,9 @@ func parseFlags() config {
 	flag.IntVar(&cfg.scanConcurrency, "scan-concurrency", 1, "Inventory records reconciled in parallel. Trivy scans themselves always run one at a time.")
 	flag.DurationVar(&cfg.scanTimeout, "scan-timeout", 10*time.Minute, "Maximum duration of a single image scan.")
 	flag.DurationVar(&cfg.scanCooldown, "scan-cooldown", 30*time.Second, "Pause between consecutive scans, to limit load on small nodes.")
+
+	flag.DurationVar(&cfg.gcInactiveTTL, "inactive-ttl", 0, "How long to retain inactive ImageInventory records before deletion. 0 disables GC.")
+	flag.DurationVar(&cfg.gcInterval, "gc-interval", time.Hour, "How often the inactive inventory GC sweep runs.")
 
 	flag.StringVar(&cfg.slackWebhook, "slack-webhook-url", envOrDefault("HEIMDALL_SLACK_WEBHOOK", ""), "Slack incoming webhook URL. Empty disables alerts.")
 	flag.StringVar(&cfg.minSeverity, "min-severity", envOrDefault("HEIMDALL_MIN_SEVERITY", "HIGH"), "Minimum severity for Slack alerts (LOW|MEDIUM|HIGH|CRITICAL).")
@@ -160,10 +166,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Inactive inventory GC.
+	if err := (&controller.GCReconciler{
+		Client:      mgr.GetClient(),
+		InactiveTTL: cfg.gcInactiveTTL,
+		Interval:    cfg.gcInterval,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to set up GCReconciler")
+		os.Exit(1)
+	}
+
 	setupLog.Info("starting manager",
 		"scanInterval", cfg.scanInterval,
 		"scanConcurrency", cfg.scanConcurrency,
 		"scanCooldown", cfg.scanCooldown,
+		"gcInactiveTTL", cfg.gcInactiveTTL,
+		"gcInterval", cfg.gcInterval,
 		"version", version,
 		"ecrEnabled", cfg.ecrEnabled,
 		"alertsEnabled", cfg.slackWebhook != "",
