@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - run: helm lint chart/heimdall
       - run: helm template heimdall chart/heimdall > /tmp/rendered.yaml
       - run: helm template heimdall chart/heimdall --set metrics.serviceMonitor.enabled=true --set metrics.podAnnotations=true --set slack.existingSecret=heimdall-slack > /tmp/rendered-all.yaml
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - uses: helm/kind-action@v1
         with:
           version: v0.33.0
@@ -160,7 +160,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
         with:
-          version: v4.3.2
+          version: v4.3.3
       - name: Package and push Helm chart to GHCR
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
