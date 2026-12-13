@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/aquasecurity/trivy v0.77.0
-	github.com/aquasecurity/trivy-db v0.0.0-20261202072336-d5a79a8e2420
+	github.com/aquasecurity/trivy-db v0.0.0-20261210083753-a5cad78003bd
 	github.com/aws/aws-sdk-go-v2/config v1.33.29
 	github.com/aws/aws-sdk-go-v2/service/ecr v1.71.0
 	github.com/google/go-containerregistry v0.22.1
