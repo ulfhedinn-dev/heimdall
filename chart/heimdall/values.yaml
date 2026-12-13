@@ -86,6 +86,11 @@ gcr:
   # uses Application Default Credentials / Workload Identity.
   enabled: true
 
+# namespace/name of dockerconfigjson Secrets used when a pod's own pull secrets
+# give no credentials (e.g. the pod is gone but its image is still inventoried).
+# Example: ["heimdall/heimdall-registry"]
+fallbackPullSecrets: []
+
 slack:
   # Incoming webhook URL. Can be set directly or via existingSecret below.
   webhookUrl: ""

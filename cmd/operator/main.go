@@ -5,12 +5,15 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"go.uber.org/zap/zapcore"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -57,6 +60,8 @@ type config struct {
 	ecrEnabled bool
 	ecrRegion  string
 	gcrEnabled bool
+
+	fallbackPullSecrets string
 }
 
 func parseFlags() config {
@@ -79,6 +84,7 @@ func parseFlags() config {
 	flag.BoolVar(&cfg.ecrEnabled, "ecr-enabled", envTrue("HEIMDALL_ECR_ENABLED"), "Enable the ECR credential provider (uses IRSA).")
 	flag.StringVar(&cfg.ecrRegion, "ecr-region", envOrDefault("AWS_REGION", ""), "Override region for the ECR credential provider.")
 	flag.BoolVar(&cfg.gcrEnabled, "gcr-enabled", true, "Enable the GCR/Artifact Registry credential provider (Google ADC / Workload Identity).")
+	flag.StringVar(&cfg.fallbackPullSecrets, "fallback-pull-secrets", envOrDefault("HEIMDALL_FALLBACK_PULL_SECRETS", ""), "Comma-separated namespace/name list of dockerconfigjson Secrets used when a pod's own pull secrets give no credentials (for example once no pod runs the image any more).")
 
 	opts := zap.Options{Development: false, TimeEncoder: zapcore.ISO8601TimeEncoder}
 	opts.BindFlags(flag.CommandLine)
@@ -126,7 +132,22 @@ func main() {
 	if cfg.gcrEnabled {
 		providers = append(providers, registry.NewGCRProvider())
 	}
-	providers = append(providers, registry.NewPullSecretProvider(&controller.ClientSecretResolver{Client: mgr.GetClient()}))
+	secretResolver := &controller.ClientSecretResolver{Client: mgr.GetClient()}
+	pullSecrets := registry.NewPullSecretProvider(secretResolver)
+	for _, ref := range strings.Split(cfg.fallbackPullSecrets, ",") {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			continue
+		}
+		ns, name, ok := strings.Cut(ref, "/")
+		if !ok || ns == "" || name == "" {
+			setupLog.Error(fmt.Errorf("invalid value %q, want namespace/name", ref), "--fallback-pull-secrets")
+			os.Exit(1)
+		}
+		pullSecrets.Fallback = append(pullSecrets.Fallback, types.NamespacedName{Namespace: ns, Name: name})
+	}
+	pullSecrets.FallbackGetter = secretResolver
+	providers = append(providers, pullSecrets)
 	creds := registry.NewChain(providers...)
 
 	// Scanner.
