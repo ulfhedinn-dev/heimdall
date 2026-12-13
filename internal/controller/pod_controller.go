@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -267,11 +268,18 @@ func (r *PodReconciler) cleanupDeletedPod(ctx context.Context, key types.Namespa
 	return nil
 }
 
+// cleanupBackoff allows enough attempts (~1s total) for a lagging informer
+// cache to catch up with our own writes.
+var cleanupBackoff = wait.Backoff{Steps: 8, Duration: 10 * time.Millisecond, Factor: 2, Jitter: 0.1}
+
 // removePodFromInventory drops the refs for key from one inventory and marks
-// it inactive when no pods are left. Both writes retry on conflict against a
-// fresh copy, because the scan reconciler updates the same object.
+// it inactive when no pods are left. The scan reconciler updates the same
+// object, so any conflict re-reads and starts over. The status write reuses the
+// object returned by the spec update rather than re-reading it: a cached read
+// right after the update can still show the old pod list and skip deactivation.
+// An inventory that is active with no pods is repaired here too.
 func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string, key types.NamespacedName, currentUID string) error {
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := retry.RetryOnConflict(cleanupBackoff, func() error {
 		var inv heimdallv1alpha1.ImageInventory
 		if err := r.Get(ctx, types.NamespacedName{Name: name}, &inv); err != nil {
 			return client.IgnoreNotFound(err)
@@ -283,22 +291,11 @@ func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string,
 			}
 			filtered = append(filtered, p)
 		}
-		if len(filtered) == len(inv.Spec.Pods) {
-			return nil
-		}
-		inv.Spec.Pods = filtered
-		return r.Update(ctx, &inv)
-	})
-	if err != nil {
-		return fmt.Errorf("update inventory %s on pod delete: %w", name, err)
-	}
-
-	// Deactivate separately, from fresh state: this also repairs an inventory
-	// whose pod list was emptied but whose earlier status write failed.
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var inv heimdallv1alpha1.ImageInventory
-		if err := r.Get(ctx, types.NamespacedName{Name: name}, &inv); err != nil {
-			return client.IgnoreNotFound(err)
+		if len(filtered) != len(inv.Spec.Pods) {
+			inv.Spec.Pods = filtered
+			if err := r.Update(ctx, &inv); err != nil {
+				return err
+			}
 		}
 		if len(inv.Spec.Pods) != 0 || !inv.Status.Active {
 			return nil
@@ -313,7 +310,7 @@ func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string,
 		return r.Status().Update(ctx, &inv)
 	})
 	if err != nil {
-		return fmt.Errorf("inactivate inventory %s: %w", name, err)
+		return fmt.Errorf("update inventory %s on pod delete: %w", name, err)
 	}
 	return nil
 }
