@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -250,40 +251,69 @@ func (r *PodReconciler) cleanupDeletedPod(ctx context.Context, key types.Namespa
 	}
 	for i := range list.Items {
 		inv := &list.Items[i]
-		filtered := make([]heimdallv1alpha1.PodRef, 0, len(inv.Spec.Pods))
-		removed := false
+		stale := len(inv.Spec.Pods) == 0 && inv.Status.Active // earlier deactivation lost a conflict
 		for _, p := range inv.Spec.Pods {
-			if p.Namespace == key.Namespace && p.Name == key.Name {
-				// Keep the ref only if its UID matches the currently-running pod
-				// (i.e., the pod was re-created and this ref is for the new one).
-				if currentUID != "" && p.UID == currentUID {
-					filtered = append(filtered, p)
-					continue
-				}
-				removed = true
+			if p.Namespace == key.Namespace && p.Name == key.Name && (currentUID == "" || p.UID != currentUID) {
+				stale = true
+			}
+		}
+		if !stale {
+			continue
+		}
+		if err := r.removePodFromInventory(ctx, inv.Name, key, currentUID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removePodFromInventory drops the refs for key from one inventory and marks
+// it inactive when no pods are left. Both writes retry on conflict against a
+// fresh copy, because the scan reconciler updates the same object.
+func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string, key types.NamespacedName, currentUID string) error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var inv heimdallv1alpha1.ImageInventory
+		if err := r.Get(ctx, types.NamespacedName{Name: name}, &inv); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		filtered := make([]heimdallv1alpha1.PodRef, 0, len(inv.Spec.Pods))
+		for _, p := range inv.Spec.Pods {
+			if p.Namespace == key.Namespace && p.Name == key.Name && (currentUID == "" || p.UID != currentUID) {
 				continue
 			}
 			filtered = append(filtered, p)
 		}
-		if !removed {
-			continue
+		if len(filtered) == len(inv.Spec.Pods) {
+			return nil
 		}
 		inv.Spec.Pods = filtered
-		if err := r.Update(ctx, inv); err != nil {
-			return fmt.Errorf("update inventory %s on pod delete: %w", inv.Name, err)
+		return r.Update(ctx, &inv)
+	})
+	if err != nil {
+		return fmt.Errorf("update inventory %s on pod delete: %w", name, err)
+	}
+
+	// Deactivate separately, from fresh state: this also repairs an inventory
+	// whose pod list was emptied but whose earlier status write failed.
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var inv heimdallv1alpha1.ImageInventory
+		if err := r.Get(ctx, types.NamespacedName{Name: name}, &inv); err != nil {
+			return client.IgnoreNotFound(err)
 		}
-		if len(filtered) == 0 && inv.Status.Active {
-			inv.Status.Active = false
-			inv.Status.Conditions = setCondition(inv.Status.Conditions, metav1.Condition{
-				Type:    "Active",
-				Status:  metav1.ConditionFalse,
-				Reason:  "NoPodsRunningImage",
-				Message: "last pod using this image was deleted",
-			})
-			if err := r.Status().Update(ctx, inv); err != nil {
-				return fmt.Errorf("inactivate inventory %s: %w", inv.Name, err)
-			}
+		if len(inv.Spec.Pods) != 0 || !inv.Status.Active {
+			return nil
 		}
+		inv.Status.Active = false
+		inv.Status.Conditions = setCondition(inv.Status.Conditions, metav1.Condition{
+			Type:    "Active",
+			Status:  metav1.ConditionFalse,
+			Reason:  "NoPodsRunningImage",
+			Message: "last pod using this image was deleted",
+		})
+		return r.Status().Update(ctx, &inv)
+	})
+	if err != nil {
+		return fmt.Errorf("inactivate inventory %s: %w", name, err)
 	}
 	return nil
 }
