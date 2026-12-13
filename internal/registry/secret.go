@@ -32,6 +32,18 @@ type PullSecretProvider struct {
 	// consult. The controller sets these per-reconcile via WithPod.
 	PodNamespace string
 	PodName      string
+
+	// Fallback secrets are consulted when the pod's own pull secrets give no
+	// match, including when the pod no longer exists. Without them, an image
+	// whose pods are gone would be scanned anonymously and fail on a private
+	// registry.
+	Fallback       []types.NamespacedName
+	FallbackGetter SecretGetter
+}
+
+// SecretGetter loads a single Secret by name.
+type SecretGetter interface {
+	GetSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error)
 }
 
 // NewPullSecretProvider constructs a provider with the given resolver.
@@ -58,23 +70,45 @@ func (p *PullSecretProvider) CanHandle(_ string) bool { return true }
 // When no secret matches the image's registry, authn.Anonymous is returned so
 // unauthenticated pulls can still be attempted for public images.
 func (p *PullSecretProvider) GetCredentials(ctx context.Context, imageRef string) (authn.Authenticator, error) {
-	if p.Resolver == nil || p.PodName == "" {
-		return authn.Anonymous, nil
-	}
 	host, err := ParseRegistry(imageRef)
 	if err != nil {
 		return nil, err
 	}
-	secrets, err := p.Resolver.SecretsForPod(ctx, p.PodNamespace, p.PodName)
-	if err != nil {
-		return nil, fmt.Errorf("resolve imagePullSecrets: %w", err)
-	}
-	for _, s := range secrets {
-		if auth, ok := extractAuthForHost(&s, host); ok {
-			return auth, nil
+	var podErr error
+	if p.Resolver != nil && p.PodName != "" {
+		secrets, err := p.Resolver.SecretsForPod(ctx, p.PodNamespace, p.PodName)
+		if err != nil {
+			podErr = fmt.Errorf("resolve imagePullSecrets: %w", err)
+		}
+		for _, s := range secrets {
+			if auth, ok := extractAuthForHost(&s, host); ok {
+				return auth, nil
+			}
 		}
 	}
+	if auth, ok := p.fallbackAuth(ctx, host); ok {
+		return auth, nil
+	}
+	if podErr != nil {
+		return nil, podErr
+	}
 	return authn.Anonymous, nil
+}
+
+func (p *PullSecretProvider) fallbackAuth(ctx context.Context, host string) (authn.Authenticator, bool) {
+	if p.FallbackGetter == nil {
+		return nil, false
+	}
+	for _, ref := range p.Fallback {
+		s, err := p.FallbackGetter.GetSecret(ctx, ref.Namespace, ref.Name)
+		if err != nil || s == nil {
+			continue
+		}
+		if auth, ok := extractAuthForHost(s, host); ok {
+			return auth, true
+		}
+	}
+	return nil, false
 }
 
 // dockerConfigJSON matches the structure of a kubernetes.io/dockerconfigjson secret.

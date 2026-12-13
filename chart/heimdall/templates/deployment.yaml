@@ -63,6 +63,9 @@ spec:
             - --ecr-enabled=true
             - --ecr-region={{ .Values.ecr.region }}
             {{- end }}
+            {{- if .Values.fallbackPullSecrets }}
+            - --fallback-pull-secrets={{ join "," .Values.fallbackPullSecrets }}
+            {{- end }}
             {{- if .Values.leaderElection.enabled }}
             - --leader-elect=true
             {{- end }}
