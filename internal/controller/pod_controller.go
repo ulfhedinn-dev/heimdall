@@ -191,6 +191,11 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 		inv.Spec.ImageRef = c.Image
 		inv.Spec.ImageDigest = c.Digest
 		inv.Spec.Pods = upsertPodRef(inv.Spec.Pods, podRef)
+		inv.Spec.ImageRepository = imageRepository(c.Image)
+		if wref := workloadRefFromPod(pod); wref != nil {
+			inv.Spec.Workloads = upsertWorkloadRef(inv.Spec.Workloads, *wref)
+		}
+		inv.Labels["heimdall.ulfhedinn.dev/image-repo"] = safeRepoLabel(inv.Spec.ImageRepository)
 		return nil
 	})
 	if err != nil {
@@ -312,6 +317,11 @@ func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string,
 	if err != nil {
 		return fmt.Errorf("update inventory %s on pod delete: %w", name, err)
 	}
+	// Best-effort: check if this deactivation was due to an image upgrade.
+	var inv heimdallv1alpha1.ImageInventory
+	if getErr := r.Get(ctx, types.NamespacedName{Name: name}, &inv); getErr == nil && !inv.Status.Active {
+		r.markSupersededIfUpgraded(ctx, &inv)
+	}
 	return nil
 }
 
@@ -340,4 +350,114 @@ func safeDigestLabel(digest string) string {
 		d = d[:12]
 	}
 	return d
+}
+
+func safeRepoLabel(repo string) string {
+	// Label values: max 63 chars, must match [a-z0-9A-Z][a-z0-9A-Z._-]*.
+	// Use a short hash to keep it DNS-safe.
+	sum := sha1.Sum([]byte(repo))
+	return hex.EncodeToString(sum[:8])
+}
+
+// imageRepository returns the registry+repo component of an image reference,
+// stripping any tag (":tag") or digest ("@sha256:…") suffix.
+func imageRepository(imageRef string) string {
+	// Strip digest first so "@sha256:…" doesn't confuse the tag split.
+	if idx := strings.Index(imageRef, "@"); idx >= 0 {
+		imageRef = imageRef[:idx]
+	}
+	// Strip tag. Only strip after the last "/", so a port ("host:5000/repo") is preserved.
+	if slash := strings.LastIndex(imageRef, "/"); slash >= 0 {
+		after := imageRef[slash+1:]
+		if colon := strings.Index(after, ":"); colon >= 0 {
+			imageRef = imageRef[:slash+1+colon]
+		}
+	} else {
+		// No slash: plain "nginx:1.25" or "nginx"
+		if colon := strings.Index(imageRef, ":"); colon >= 0 {
+			imageRef = imageRef[:colon]
+		}
+	}
+	return imageRef
+}
+
+func upsertWorkloadRef(existing []heimdallv1alpha1.WorkloadRef, ref heimdallv1alpha1.WorkloadRef) []heimdallv1alpha1.WorkloadRef {
+	for i := range existing {
+		if existing[i].UID == ref.UID {
+			existing[i] = ref
+			return existing
+		}
+	}
+	return append(existing, ref)
+}
+
+// workloadRefFromPod returns a WorkloadRef for the first owner reference on the
+// pod. For Deployment-managed pods this will be a ReplicaSet; for DaemonSet /
+// StatefulSet pods it will be the controller directly.
+func workloadRefFromPod(pod *corev1.Pod) *heimdallv1alpha1.WorkloadRef {
+	for _, ref := range pod.OwnerReferences {
+		if ref.Controller != nil && *ref.Controller {
+			return &heimdallv1alpha1.WorkloadRef{
+				Kind:      ref.Kind,
+				Name:      ref.Name,
+				Namespace: pod.Namespace,
+				UID:       string(ref.UID),
+			}
+		}
+	}
+	return nil
+}
+
+// markSupersededIfUpgraded looks for another active ImageInventory with the
+// same image repository and, if found, records the upgrade on the
+// VulnerabilityReport for the now-inactive inventory.
+func (r *PodReconciler) markSupersededIfUpgraded(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) {
+	if inv.Spec.ImageRepository == "" {
+		return
+	}
+	logger := log.FromContext(ctx)
+
+	var all heimdallv1alpha1.ImageInventoryList
+	if err := r.List(ctx, &all); err != nil {
+		logger.Error(err, "list inventories for upgrade detection")
+		return
+	}
+
+	var successorRef string
+	for i := range all.Items {
+		candidate := &all.Items[i]
+		if candidate.Name == inv.Name {
+			continue
+		}
+		if candidate.Spec.ImageRepository != inv.Spec.ImageRepository {
+			continue
+		}
+		if !candidate.Status.Active {
+			continue
+		}
+		successorRef = candidate.Spec.ImageRef
+		break
+	}
+	if successorRef == "" {
+		return
+	}
+
+	reportName := reportNameForDigest(inv.Spec.ImageDigest)
+	var report heimdallv1alpha1.VulnerabilityReport
+	if err := r.Get(ctx, types.NamespacedName{Name: reportName}, &report); err != nil {
+		if !apierrors.IsNotFound(err) {
+			logger.Error(err, "get vuln report for supersede", "report", reportName)
+		}
+		return
+	}
+	if report.Spec.SupersededBy != "" {
+		return // already marked
+	}
+	now := metav1.Now()
+	report.Spec.SupersededBy = successorRef
+	report.Spec.SupersededAt = &now
+	if err := r.Update(ctx, &report); err != nil {
+		logger.Error(err, "mark vuln report superseded", "report", reportName)
+	}
+	logger.Info("marked report superseded by upgrade", "report", reportName, "supersededBy", successorRef)
 }
