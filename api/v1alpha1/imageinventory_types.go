@@ -69,6 +69,28 @@ const (
 	ScanResultError      ScanResult = "Error"
 )
 
+// InventoryState says whether an image is still in use.
+// +kubebuilder:validation:Enum=Active;Idle;Stale
+type InventoryState string
+
+// Inventory states reported in ImageInventory status.
+const (
+	StateActive InventoryState = "Active"
+	StateIdle   InventoryState = "Idle"
+	StateStale  InventoryState = "Stale"
+)
+
+// Exposure is the SLA position of an image's fixable CRITICAL and HIGH findings.
+type Exposure struct {
+	// SLAStartedAt is when the SLA timer of the finding closest to (or past)
+	// its deadline started: that finding's first detection. It is never reset.
+	// +optional
+	SLAStartedAt *metav1.Time `json:"slaStartedAt,omitempty"`
+
+	// SLABreached is true when a fixable finding is older than its SLA.
+	SLABreached bool `json:"slaBreached"`
+}
+
 // ImageInventoryStatus defines the observed state of an ImageInventory record.
 type ImageInventoryStatus struct {
 	// LastScannedAt is the timestamp of the most recent completed scan attempt.
@@ -96,6 +118,49 @@ type ImageInventoryStatus struct {
 	// Active is true when at least one pod is currently running this image.
 	Active bool `json:"active"`
 
+	// State is Active (a pod runs the image), Idle (no pod, but seen within
+	// the grace window, so it is expected to run again) or Stale (not seen for
+	// longer than the grace window).
+	// +optional
+	State InventoryState `json:"state,omitempty"`
+
+	// FirstSeen is when a pod was first observed using this image.
+	// +optional
+	FirstSeen *metav1.Time `json:"firstSeen,omitempty"`
+
+	// LastSeen is the last time a pod was observed using this image.
+	// +optional
+	LastSeen *metav1.Time `json:"lastSeen,omitempty"`
+
+	// LastSeenWorkload is the top-level owner (for example a CronJob or
+	// Deployment) of the pod where the image was last seen.
+	// +optional
+	LastSeenWorkload *WorkloadRef `json:"lastSeenWorkload,omitempty"`
+
+	// Sightings holds the start times of the most recent runs (transitions from
+	// no pods to at least one pod), oldest first. The observed cadence of
+	// periodic workloads is derived from the gaps between them.
+	// +optional
+	Sightings []metav1.Time `json:"sightings,omitempty"`
+
+	// StaleAfterOverride is the raw value of the
+	// heimdall.ulfhedinn.dev/stale-after annotation last seen on a pod.
+	// +optional
+	StaleAfterOverride string `json:"staleAfterOverride,omitempty"`
+
+	// GraceWindow is how long the image may go unseen before it becomes Stale.
+	// Unset when the image is pinned with the "never" override.
+	// +optional
+	GraceWindow *metav1.Duration `json:"graceWindow,omitempty"`
+
+	// StaleSince is when the image became Stale. Unset while Active or Idle.
+	// +optional
+	StaleSince *metav1.Time `json:"staleSince,omitempty"`
+
+	// Exposure tracks the CVE-resolution SLA for findings that have a fix.
+	// +optional
+	Exposure *Exposure `json:"exposure,omitempty"`
+
 	// LastError is the most recent scan error, if any.
 	// +optional
 	LastError string `json:"lastError,omitempty"`
@@ -115,6 +180,8 @@ type ImageInventoryStatus struct {
 // +kubebuilder:printcolumn:name="Result",type="string",JSONPath=".status.scanResult"
 // +kubebuilder:printcolumn:name="Critical",type="integer",JSONPath=".status.criticalCount"
 // +kubebuilder:printcolumn:name="High",type="integer",JSONPath=".status.highCount"
+// +kubebuilder:printcolumn:name="State",type="string",JSONPath=".status.state"
+// +kubebuilder:printcolumn:name="LastSeen",type="date",JSONPath=".status.lastSeen"
 // +kubebuilder:printcolumn:name="LastScan",type="date",JSONPath=".status.lastScannedAt"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 

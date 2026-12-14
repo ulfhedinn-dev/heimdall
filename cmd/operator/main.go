@@ -27,6 +27,7 @@ import (
 	"github.com/ulfhedinn-dev/heimdall/internal/controller"
 	"github.com/ulfhedinn-dev/heimdall/internal/registry"
 	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
+	"github.com/ulfhedinn-dev/heimdall/internal/staleness"
 )
 
 var (
@@ -62,6 +63,14 @@ type config struct {
 	gcrEnabled bool
 
 	fallbackPullSecrets string
+
+	staleAfter        time.Duration
+	maxStaleAfter     time.Duration
+	graceMultiplier   float64
+	staleScanInterval time.Duration
+	historicalAfter   time.Duration
+	slaCritical       time.Duration
+	slaHigh           time.Duration
 }
 
 func parseFlags() config {
@@ -74,6 +83,14 @@ func parseFlags() config {
 	flag.IntVar(&cfg.scanConcurrency, "scan-concurrency", 1, "Inventory records reconciled in parallel. Trivy scans themselves always run one at a time.")
 	flag.DurationVar(&cfg.scanTimeout, "scan-timeout", 10*time.Minute, "Maximum duration of a single image scan.")
 	flag.DurationVar(&cfg.scanCooldown, "scan-cooldown", 30*time.Second, "Pause between consecutive scans, to limit load on small nodes.")
+
+	flag.DurationVar(&cfg.staleAfter, "stale-after", 30*24*time.Hour, "How long an image may go unseen before it is stale. Extended for images with a CronJob schedule or an observed run cadence; overridden by the heimdall.ulfhedinn.dev/stale-after pod annotation.")
+	flag.DurationVar(&cfg.maxStaleAfter, "max-stale-after", 365*24*time.Hour, "Upper bound for a computed grace window (an annotation override is exempt).")
+	flag.Float64Var(&cfg.graceMultiplier, "grace-multiplier", 2, "Grace window as a multiple of a CronJob schedule interval or observed run cadence.")
+	flag.DurationVar(&cfg.staleScanInterval, "stale-scan-interval", 7*24*time.Hour, "Rescan cadence for stale images (no pod and past the grace window).")
+	flag.DurationVar(&cfg.historicalAfter, "historical-after", 90*24*time.Hour, "How long an image stays stale before it is marked historical and leaves the vulnerability metrics. Seeing the image again restarts this timer.")
+	flag.DurationVar(&cfg.slaCritical, "sla-critical", 7*24*time.Hour, "CVE-resolution SLA for CRITICAL findings that have a fix.")
+	flag.DurationVar(&cfg.slaHigh, "sla-high", 30*24*time.Hour, "CVE-resolution SLA for HIGH findings that have a fix.")
 
 	flag.StringVar(&cfg.slackWebhook, "slack-webhook-url", envOrDefault("HEIMDALL_SLACK_WEBHOOK", ""), "Slack incoming webhook URL. Empty disables alerts.")
 	flag.StringVar(&cfg.minSeverity, "min-severity", envOrDefault("HEIMDALL_MIN_SEVERITY", "HIGH"), "Minimum severity for Slack alerts (LOW|MEDIUM|HIGH|CRITICAL).")
@@ -176,8 +193,22 @@ func main() {
 		Interval:      cfg.scanInterval,
 		ScanTimeout:   cfg.scanTimeout,
 		MaxConcurrent: cfg.scanConcurrency,
+		Staleness: staleness.Config{
+			DefaultGrace:    cfg.staleAfter,
+			MaxGrace:        cfg.maxStaleAfter,
+			Multiplier:      cfg.graceMultiplier,
+			HistoricalAfter: cfg.historicalAfter,
+			SLACritical:     cfg.slaCritical,
+			SLAHigh:         cfg.slaHigh,
+		},
+		StaleScanInterval: cfg.staleScanInterval,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up ImageScanReconciler")
+		os.Exit(1)
+	}
+
+	if err := controller.RegisterInventoryStateMetric(mgr.GetClient()); err != nil {
+		setupLog.Error(err, "unable to register inventory state metric")
 		os.Exit(1)
 	}
 
