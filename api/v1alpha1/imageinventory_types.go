@@ -4,6 +4,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// WorkloadRef identifies the top-level owner of pods running this image.
+type WorkloadRef struct {
+	// Kind is the owner resource kind (e.g. ReplicaSet, StatefulSet, DaemonSet, Job).
+	Kind string `json:"kind"`
+	// Name is the name of the owner.
+	Name string `json:"name"`
+	// Namespace of the owning workload.
+	Namespace string `json:"namespace"`
+	// UID of the owning workload.
+	UID string `json:"uid"`
+}
+
 // PodRef identifies a Pod that is running a particular image.
 type PodRef struct {
 	// Namespace of the pod.
@@ -32,6 +44,17 @@ type ImageInventorySpec struct {
 	// is retained as historical data and marked inactive.
 	// +optional
 	Pods []PodRef `json:"pods,omitempty"`
+
+	// Workloads is the set of workload owners (ReplicaSet, StatefulSet, etc.)
+	// currently running this image, derived from pod owner references.
+	// +optional
+	Workloads []WorkloadRef `json:"workloads,omitempty"`
+
+	// ImageRepository is the registry+repo part of the image reference with
+	// tag and digest stripped (e.g. "docker.io/nginx"). Used to group
+	// inventory entries for the same image across versions.
+	// +optional
+	ImageRepository string `json:"imageRepository,omitempty"`
 }
 
 // ScanResult is the summary verdict of the most recent scan.
