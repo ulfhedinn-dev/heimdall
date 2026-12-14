@@ -134,8 +134,16 @@ func Grace(cfg Config, in Input) (grace time.Duration, never bool) {
 	return grace, false
 }
 
+// Bounds for an override. Pod authors control the annotation, so a value that
+// would make an image stale at once or effectively never is rejected (use
+// "never" to pin an image deliberately).
+const (
+	minOverride = time.Hour
+	maxOverride = 10 * 365 * 24 * time.Hour
+)
+
 // ParseOverride parses an override such as "90d", "36h" or "never". ok is
-// false for empty or invalid values, which are ignored.
+// false for empty, invalid or out-of-range values, which are ignored.
 func ParseOverride(s string) (d time.Duration, never, ok bool) {
 	s = strings.TrimSpace(strings.ToLower(s))
 	switch {
@@ -145,13 +153,14 @@ func ParseOverride(s string) (d time.Duration, never, ok bool) {
 		return 0, true, true
 	case strings.HasSuffix(s, "d"):
 		n, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
-		if err != nil || n <= 0 {
+		// Also false for NaN and +Inf; compare in days to avoid overflow.
+		if err != nil || !(n >= minOverride.Hours()/24 && n <= maxOverride.Hours()/24) {
 			return 0, false, false
 		}
 		return time.Duration(n * float64(24*time.Hour)), false, true
 	}
 	d, err := time.ParseDuration(s)
-	if err != nil || d <= 0 {
+	if err != nil || d < minOverride || d > maxOverride {
 		return 0, false, false
 	}
 	return d, false, true

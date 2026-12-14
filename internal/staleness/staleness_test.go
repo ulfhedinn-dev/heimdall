@@ -161,3 +161,19 @@ func TestHistorical(t *testing.T) {
 		})
 	}
 }
+
+func TestParseOverrideRejectsHostileValues(t *testing.T) {
+	for _, in := range []string{"nand", "infd", "-infd", "1e300d", "99999999999d", "0d", "-1d", "0.01d", "30m", "99999h", "soon", "", "d"} {
+		if d, never, ok := ParseOverride(in); ok {
+			t.Errorf("ParseOverride(%q) = %v, never=%v, ok; want rejected", in, d, never)
+		}
+	}
+	for in, want := range map[string]time.Duration{"1h": time.Hour, "90d": 90 * day, "1.5d": 36 * time.Hour, "36H": 36 * time.Hour, "3650d": 3650 * day} {
+		if d, never, ok := ParseOverride(in); !ok || never || d != want {
+			t.Errorf("ParseOverride(%q) = %v, never=%v, ok=%v; want %v", in, d, never, ok, want)
+		}
+	}
+	if _, never, ok := ParseOverride("Never"); !ok || !never {
+		t.Error(`"Never" should pin the image`)
+	}
+}

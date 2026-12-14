@@ -382,3 +382,79 @@ heimdall_images{state="stale"} 1
 		t.Fatal(err)
 	}
 }
+
+func TestResolvedOwnerIsNotReplacedByLessSpecificOne(t *testing.T) {
+	ctx := context.Background()
+	yes := true
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: "batch", Name: "yearly-1", UID: "job-uid",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: "yearly", UID: "cj-uid", Controller: &yes}}}}
+	pod := jobPod("batch", "yearly-1-a", "pod-1", "yearly-1", "job-uid")
+	c := newClient(t, job, pod)
+	r := &PodReconciler{Client: c, InventoryNamePrefix: "img-"}
+	reconcilePod := func(p *corev1.Pod) {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: p.Namespace, Name: p.Name}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcilePod(pod)
+	name := r.inventoryNameForDigest(digestA)
+	if w := getInv(t, c, name).Status.LastSeenWorkload; w == nil || w.Kind != "CronJob" {
+		t.Fatalf("workload = %+v, want the CronJob", w)
+	}
+
+	// The Job is garbage collected (TTL) while a retry pod of it still runs: the
+	// parent can no longer be read, which must not downgrade the owner to Job.
+	if err := c.Delete(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	pod2 := jobPod("batch", "yearly-1-b", "pod-2", "yearly-1", "job-uid")
+	if err := c.Create(ctx, pod2); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePod(pod2)
+	if w := getInv(t, c, name).Status.LastSeenWorkload; w == nil || w.Kind != "CronJob" || w.Name != "yearly" {
+		t.Fatalf("workload = %+v after the Job was deleted, want the CronJob kept", w)
+	}
+
+	// With no earlier record the less specific owner is still better than none.
+	other := jobPod("batch", "x-a", "pod-3", "gone", "gone-uid")
+	other.Spec.Containers[0].Name = "other"
+	other.Status.ContainerStatuses[0].Name = "other"
+	other.Status.ContainerStatuses[0].ImageID = "docker.io/library/nginx@" + digestB
+	if err := c.Create(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePod(other)
+	if w := getInv(t, c, r.inventoryNameForDigest(digestB)).Status.LastSeenWorkload; w == nil || w.Kind != "Job" {
+		t.Fatalf("first sighting workload = %+v, want the Job", w)
+	}
+}
+
+func TestOverrideDoesNotFlapBetweenPodsSharingADigest(t *testing.T) {
+	ctx := context.Background()
+	a := jobPod("batch", "a", "uid-a", "j", "j-uid")
+	a.Annotations = map[string]string{staleness.OverrideAnnotation: "never"}
+	b := jobPod("batch", "b", "uid-b", "j", "j-uid") // same image, no annotation
+	c := newClient(t, a, b)
+	r := &PodReconciler{Client: c, InventoryNamePrefix: "img-"}
+	name := r.inventoryNameForDigest(digestA)
+	reconcile := func(p *corev1.Pod) {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: p.Namespace, Name: p.Name}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Any order of events within one run ends with the annotated pod's value.
+	for _, order := range [][]*corev1.Pod{{a, b, b, a, b}, {b, a, b, b}} {
+		if err := c.Delete(ctx, &heimdallv1alpha1.ImageInventory{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil && client.IgnoreNotFound(err) != nil {
+			t.Fatal(err)
+		}
+		for _, p := range order {
+			reconcile(p)
+		}
+		if got := getInv(t, c, name).Status.StaleAfterOverride; got != "never" {
+			t.Errorf("override after %d events = %q, want never", len(order), got)
+		}
+	}
+}

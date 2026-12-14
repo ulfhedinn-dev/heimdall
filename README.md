@@ -168,7 +168,9 @@ metadata:
 
 **Age-out.** A stale image is marked historical (`Historical` condition; its series leave `heimdall_image_vulnerabilities`) after `--historical-after` (90d) unseen. Seeing it again restarts that timer. It is marked historical sooner if a fixable CRITICAL (`--sla-critical`, 7d) or HIGH (`--sla-high`, 30d) finding breached its SLA without the image being seen since the SLA timer started. `status.exposure.slaStartedAt` is never reset. Historical images stay as records and are not rescanned.
 
-**Upgrading.** Existing inventories are backfilled on first reconcile: `lastSeen` comes from the last scan (or creation time) for images without pods. Images that were inactive but are inside the grace window become Idle and are scanned again.
+**Upgrading.** Existing inventories are backfilled on first reconcile: `lastSeen` comes from the last scan (or creation time) for images without pods. Images that were inactive but are inside the grace window become Idle and are scanned again, so expect a one-time burst of rescans after the upgrade (`--scan-cooldown` spaces them out).
+
+Notes: an override must be between 1h and 3650d (or `never`); anything else is ignored. The longest gap among the last 8 runs sets the observed cadence, so one long outage raises the grace window to twice that gap (up to the cap). Heimdall now also watches Jobs, ReplicaSets (metadata only) and CronJobs cluster-wide to find the owning workload.
 
 ## Metrics
 

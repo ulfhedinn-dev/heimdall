@@ -88,15 +88,16 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	containers := ExtractContainers(&pod)
 	var owner *heimdallv1alpha1.WorkloadRef
 	ownerResolved := false
+	ownerComplete := true
 	for _, c := range containers {
 		if c.Digest == "" {
 			continue
 		}
 		if !ownerResolved {
-			owner = r.topOwner(ctx, &pod)
+			owner, ownerComplete = r.topOwner(ctx, &pod)
 			ownerResolved = true
 		}
-		if err := r.upsertInventory(ctx, &pod, c, owner); err != nil {
+		if err := r.upsertInventory(ctx, &pod, c, owner, ownerComplete); err != nil {
 			if apierrors.IsConflict(err) {
 				// Another writer (usually the scanner updating status) got
 				// there first; retry with fresh data.
@@ -190,7 +191,7 @@ func (r *PodReconciler) inventoryNameForDigest(digest string) string {
 	return r.InventoryNamePrefix + hex.EncodeToString(sum[:10])
 }
 
-func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c ContainerSpec, owner *heimdallv1alpha1.WorkloadRef) error {
+func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c ContainerSpec, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool) error {
 	name := r.inventoryNameForDigest(c.Digest)
 	inv := &heimdallv1alpha1.ImageInventory{}
 	inv.Name = name
@@ -225,7 +226,7 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 	// Status subresource: mark active, preserve scan counts, ensure Pending is
 	// set on first write. inv holds the object as just written, which the
 	// informer cache may not have caught up with yet.
-	return r.ensureInventoryStatus(ctx, inv, owner, pod.Annotations[staleness.OverrideAnnotation])
+	return r.ensureInventoryStatus(ctx, inv, owner, ownerComplete, pod.Annotations[staleness.OverrideAnnotation])
 }
 
 // lastSeenWriteInterval throttles lastSeen writes so pod status churn does not
@@ -233,7 +234,7 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 // images with running pods, and deactivation stamps it exactly.
 const lastSeenWriteInterval = 5 * time.Minute
 
-func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, owner *heimdallv1alpha1.WorkloadRef, override string) error {
+func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool, override string) error {
 	changed := false
 	now := r.now()
 	if !inv.Status.Active {
@@ -251,6 +252,10 @@ func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdall
 			inv.Status.Sightings[i] = metav1.Time{Time: s}
 		}
 		inv.Status.LastSeen = &metav1.Time{Time: now}
+		// A new run starts from its own annotation; within the run only
+		// annotated pods set it, so pods of other workloads sharing the digest
+		// cannot flip it back and forth.
+		inv.Status.StaleAfterOverride = override
 	}
 	if inv.Status.FirstSeen == nil {
 		inv.Status.FirstSeen = &metav1.Time{Time: now}
@@ -260,11 +265,13 @@ func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdall
 		inv.Status.LastSeen = &metav1.Time{Time: now}
 		changed = true
 	}
-	if owner != nil && (inv.Status.LastSeenWorkload == nil || *inv.Status.LastSeenWorkload != *owner) {
+	// A less specific owner (the parent could not be read, for example because
+	// the Job was already garbage collected) must not replace a recorded one.
+	if owner != nil && (inv.Status.LastSeenWorkload == nil || (ownerComplete && *inv.Status.LastSeenWorkload != *owner)) {
 		inv.Status.LastSeenWorkload = owner
 		changed = true
 	}
-	if override != inv.Status.StaleAfterOverride {
+	if override != "" && override != inv.Status.StaleAfterOverride {
 		inv.Status.StaleAfterOverride = override
 		changed = true
 	}
@@ -599,10 +606,14 @@ func controllerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
 // topOwner returns the top-level workload that owns the pod (a CronJob rather
 // than its Job, a Deployment rather than its ReplicaSet). When a parent cannot
 // be read it returns the deepest owner found, and nil for an unowned pod.
-func (r *PodReconciler) topOwner(ctx context.Context, pod *corev1.Pod) *heimdallv1alpha1.WorkloadRef {
+//
+// resolved is false when following a parent failed (for example the Job was
+// already garbage collected), so the result may be less specific than a
+// previously recorded owner.
+func (r *PodReconciler) topOwner(ctx context.Context, pod *corev1.Pod) (owner *heimdallv1alpha1.WorkloadRef, resolved bool) {
 	ref := controllerRef(pod.OwnerReferences)
 	if ref == nil {
-		return nil
+		return nil, true
 	}
 	cur := heimdallv1alpha1.WorkloadRef{Kind: ref.Kind, Name: ref.Name, Namespace: pod.Namespace, UID: string(ref.UID)}
 	for depth := 0; depth < 3; depth++ {
@@ -613,7 +624,7 @@ func (r *PodReconciler) topOwner(ctx context.Context, pod *corev1.Pod) *heimdall
 		meta := &metav1.PartialObjectMetadata{}
 		meta.SetGroupVersionKind(gvk)
 		if err := r.Get(ctx, types.NamespacedName{Namespace: cur.Namespace, Name: cur.Name}, meta); err != nil {
-			break
+			return &cur, false
 		}
 		parent := controllerRef(meta.OwnerReferences)
 		if parent == nil {
@@ -621,5 +632,5 @@ func (r *PodReconciler) topOwner(ctx context.Context, pod *corev1.Pod) *heimdall
 		}
 		cur = heimdallv1alpha1.WorkloadRef{Kind: parent.Kind, Name: parent.Name, Namespace: pod.Namespace, UID: string(parent.UID)}
 	}
-	return &cur
+	return &cur, true
 }
