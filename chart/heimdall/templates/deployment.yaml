@@ -53,6 +53,13 @@ spec:
             - --scan-concurrency={{ .Values.scan.concurrency }}
             - --scan-timeout={{ .Values.scan.timeoutMinutes }}m
             - --scan-cooldown={{ .Values.scan.cooldownSeconds }}s
+            - --stale-after={{ .Values.staleness.staleAfterHours }}h
+            - --max-stale-after={{ .Values.staleness.maxStaleAfterHours }}h
+            - --grace-multiplier={{ .Values.staleness.graceMultiplier }}
+            - --stale-scan-interval={{ .Values.staleness.staleScanIntervalHours }}h
+            - --historical-after={{ .Values.staleness.historicalAfterHours }}h
+            - --sla-critical={{ .Values.staleness.slaCriticalHours }}h
+            - --sla-high={{ .Values.staleness.slaHighHours }}h
             - --gcr-enabled={{ .Values.gcr.enabled }}
             - --min-severity={{ .Values.slack.minSeverity }}
             - --trivy-cache-dir={{ .Values.trivy.cacheDir }}

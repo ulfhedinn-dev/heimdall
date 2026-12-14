@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
@@ -21,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
+	"github.com/ulfhedinn-dev/heimdall/internal/staleness"
 )
 
 // PodReconciler watches Pod objects cluster-wide, extracts the unique image
@@ -33,6 +35,16 @@ type PodReconciler struct {
 	// InventoryNamePrefix prefixes the generated ImageInventory name. Defaults
 	// to "img-".
 	InventoryNamePrefix string
+
+	// Clock is overridable for tests. Nil means time.Now.
+	Clock func() time.Time
+}
+
+func (r *PodReconciler) now() time.Time {
+	if r.Clock != nil {
+		return r.Clock()
+	}
+	return time.Now()
 }
 
 // ContainerSpec is an internal projection of a pod's container entries
@@ -46,6 +58,8 @@ type ContainerSpec struct {
 
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get
+// +kubebuilder:rbac:groups=batch,resources=jobs;cronjobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=heimdall.ulfhedinn.dev,resources=imageinventories,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=heimdall.ulfhedinn.dev,resources=imageinventories/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=heimdall.ulfhedinn.dev,resources=vulnerabilityreports,verbs=get;list;watch;create;update;patch;delete
@@ -72,11 +86,18 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	// has not yet been pulled will have an empty digest; we skip them for now
 	// — the controller will reconcile again when the status changes.
 	containers := ExtractContainers(&pod)
+	var owner *heimdallv1alpha1.WorkloadRef
+	ownerResolved := false
+	ownerComplete := true
 	for _, c := range containers {
 		if c.Digest == "" {
 			continue
 		}
-		if err := r.upsertInventory(ctx, &pod, c); err != nil {
+		if !ownerResolved {
+			owner, ownerComplete = r.topOwner(ctx, &pod)
+			ownerResolved = true
+		}
+		if err := r.upsertInventory(ctx, &pod, c, owner, ownerComplete); err != nil {
 			if apierrors.IsConflict(err) {
 				// Another writer (usually the scanner updating status) got
 				// there first; retry with fresh data.
@@ -170,7 +191,7 @@ func (r *PodReconciler) inventoryNameForDigest(digest string) string {
 	return r.InventoryNamePrefix + hex.EncodeToString(sum[:10])
 }
 
-func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c ContainerSpec) error {
+func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c ContainerSpec, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool) error {
 	name := r.inventoryNameForDigest(c.Digest)
 	inv := &heimdallv1alpha1.ImageInventory{}
 	inv.Name = name
@@ -205,13 +226,53 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 	// Status subresource: mark active, preserve scan counts, ensure Pending is
 	// set on first write. inv holds the object as just written, which the
 	// informer cache may not have caught up with yet.
-	return r.ensureInventoryStatus(ctx, inv)
+	return r.ensureInventoryStatus(ctx, inv, owner, ownerComplete, pod.Annotations[staleness.OverrideAnnotation])
 }
 
-func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) error {
+// lastSeenWriteInterval throttles lastSeen writes so pod status churn does not
+// turn into a write per event. The scan reconciler also refreshes lastSeen for
+// images with running pods, and deactivation stamps it exactly.
+const lastSeenWriteInterval = 5 * time.Minute
+
+func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool, override string) error {
 	changed := false
+	now := r.now()
 	if !inv.Status.Active {
 		inv.Status.Active = true
+		changed = true
+		// Going from no pods to a pod starts a run; the gaps between runs give
+		// the observed cadence of periodic workloads.
+		sightings := make([]time.Time, 0, len(inv.Status.Sightings)+1)
+		for _, s := range inv.Status.Sightings {
+			sightings = append(sightings, s.Time)
+		}
+		sightings = staleness.AddSighting(sightings, now)
+		inv.Status.Sightings = make([]metav1.Time, len(sightings))
+		for i, s := range sightings {
+			inv.Status.Sightings[i] = metav1.Time{Time: s}
+		}
+		inv.Status.LastSeen = &metav1.Time{Time: now}
+		// A new run starts from its own annotation; within the run only
+		// annotated pods set it, so pods of other workloads sharing the digest
+		// cannot flip it back and forth.
+		inv.Status.StaleAfterOverride = override
+	}
+	if inv.Status.FirstSeen == nil {
+		inv.Status.FirstSeen = &metav1.Time{Time: now}
+		changed = true
+	}
+	if inv.Status.LastSeen == nil || now.Sub(inv.Status.LastSeen.Time) >= lastSeenWriteInterval {
+		inv.Status.LastSeen = &metav1.Time{Time: now}
+		changed = true
+	}
+	// A less specific owner (the parent could not be read, for example because
+	// the Job was already garbage collected) must not replace a recorded one.
+	if owner != nil && (inv.Status.LastSeenWorkload == nil || (ownerComplete && *inv.Status.LastSeenWorkload != *owner)) {
+		inv.Status.LastSeenWorkload = owner
+		changed = true
+	}
+	if override != "" && override != inv.Status.StaleAfterOverride {
+		inv.Status.StaleAfterOverride = override
 		changed = true
 	}
 	if inv.Status.ScanResult == "" {
@@ -310,6 +371,9 @@ func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string,
 			return nil
 		}
 		inv.Status.Active = false
+		// The last pod was just seen; this is the moment the grace window
+		// starts counting from.
+		inv.Status.LastSeen = &metav1.Time{Time: r.now()}
 		inv.Status.Conditions = setCondition(inv.Status.Conditions, metav1.Condition{
 			Type:    "Active",
 			Status:  metav1.ConditionFalse,
@@ -521,4 +585,52 @@ func (r *PodReconciler) markSupersededIfUpgraded(ctx context.Context, inv *heimd
 		return
 	}
 	logger.Info("marked report superseded by upgrade", "report", reportName, "supersededBy", successorRef)
+}
+
+// ownerKinds are the kinds worth following to a parent: pods of a CronJob are
+// owned by a Job, pods of a Deployment by a ReplicaSet.
+var ownerKinds = map[string]schema.GroupVersionKind{
+	"Job":        {Group: "batch", Version: "v1", Kind: "Job"},
+	"ReplicaSet": {Group: "apps", Version: "v1", Kind: "ReplicaSet"},
+}
+
+func controllerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
+	for i := range refs {
+		if refs[i].Controller != nil && *refs[i].Controller {
+			return &refs[i]
+		}
+	}
+	return nil
+}
+
+// topOwner returns the top-level workload that owns the pod (a CronJob rather
+// than its Job, a Deployment rather than its ReplicaSet). When a parent cannot
+// be read it returns the deepest owner found, and nil for an unowned pod.
+//
+// resolved is false when following a parent failed (for example the Job was
+// already garbage collected), so the result may be less specific than a
+// previously recorded owner.
+func (r *PodReconciler) topOwner(ctx context.Context, pod *corev1.Pod) (owner *heimdallv1alpha1.WorkloadRef, resolved bool) {
+	ref := controllerRef(pod.OwnerReferences)
+	if ref == nil {
+		return nil, true
+	}
+	cur := heimdallv1alpha1.WorkloadRef{Kind: ref.Kind, Name: ref.Name, Namespace: pod.Namespace, UID: string(ref.UID)}
+	for depth := 0; depth < 3; depth++ {
+		gvk, ok := ownerKinds[cur.Kind]
+		if !ok {
+			break
+		}
+		meta := &metav1.PartialObjectMetadata{}
+		meta.SetGroupVersionKind(gvk)
+		if err := r.Get(ctx, types.NamespacedName{Namespace: cur.Namespace, Name: cur.Name}, meta); err != nil {
+			return &cur, false
+		}
+		parent := controllerRef(meta.OwnerReferences)
+		if parent == nil {
+			break
+		}
+		cur = heimdallv1alpha1.WorkloadRef{Kind: parent.Kind, Name: parent.Name, Namespace: pod.Namespace, UID: string(parent.UID)}
+	}
+	return &cur, true
 }

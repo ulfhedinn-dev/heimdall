@@ -14,7 +14,7 @@ It is built for small clusters (it runs on Raspberry Pi): scans run one at a tim
 ## What it does
 
 - **Pod watcher**: watches every `Pod` cluster-wide (regular, init, sidecar and ephemeral containers) and takes each container's image **digest** from the pod status. Containers whose image hasn't been pulled yet are picked up once they have a digest.
-- **Inventory**: keeps one cluster-scoped `ImageInventory` per unique digest, listing every pod that uses it. When the last pod using a digest is deleted, the record is kept as history and marked inactive. It is no longer rescanned.
+- **Inventory**: keeps one cluster-scoped `ImageInventory` per unique digest, listing every pod that uses it. The record tracks `firstSeen` and `lastSeen` and the workload the image ran in. When the last pod is deleted the image is not dropped: it becomes **Idle** and keeps being scanned, because periodic workloads (CronJobs, batch runners, schedulers) vanish between runs but stay exposed. See [Idle and stale images](#idle-and-stale-images).
 - **Scanner**: runs the Trivy library **in-process** (no `trivy` binary, no `exec`) against the registry, scanning OS packages and language dependencies. The result is one `VulnerabilityReport` per digest. For multi-arch images, the variant matching the operator's own architecture is scanned. Each digest is rescanned on an interval (default hourly), so new CVEs in the Trivy DB show up without a redeploy.
 - **Alerts**: posts findings at or above a minimum severity (default HIGH) to a Slack incoming webhook. Only findings that weren't in the digest's previous report are sent. That state lives in the `VulnerabilityReport`, so restarts and rescans don't repeat old alerts.
 - **Metrics**: Prometheus metrics on `:8080/metrics` (see [Metrics](#metrics)).
@@ -150,13 +150,37 @@ status:
 
 Reports store at most 3000 findings, keeping the most severe, so they stay under etcd's object size limit. When findings are left out, the report gets a `heimdall.ulfhedinn.dev/truncated-findings` annotation with the count. The status summary always counts every finding.
 
+## Idle and stale images
+
+An image's `status.state` comes from when it was last seen, not from pod deletion:
+
+- **Active**: a pod uses it.
+- **Idle**: no pod, but seen within the grace window. Scanned on the normal interval and counted in `heimdall_scans_total`, since it is expected to run again.
+- **Stale**: no pod for longer than the grace window. Still listed with its findings, rescanned every `--stale-scan-interval` (7d), and its scans are counted in `heimdall_stale_scans_total`, not `heimdall_scans_total`. Scan failures are still recorded on the inventory (`lastError`).
+
+The grace window is the longest of `--stale-after` (default 30d), `--grace-multiplier` (2) times the schedule interval of the owning CronJob, and 2 times the longest gap between the last runs Heimdall saw (any workload kind, at least 3 runs), capped at `--max-stale-after`. To set it yourself, annotate the pod template:
+
+```yaml
+metadata:
+  annotations:
+    heimdall.ulfhedinn.dev/stale-after: 90d   # or 36h, or "never"
+```
+
+**Age-out.** A stale image is marked historical (`Historical` condition; its series leave `heimdall_image_vulnerabilities`) after `--historical-after` (90d) unseen. Seeing it again restarts that timer. It is marked historical sooner if a fixable CRITICAL (`--sla-critical`, 7d) or HIGH (`--sla-high`, 30d) finding breached its SLA without the image being seen since the SLA timer started. `status.exposure.slaStartedAt` is never reset. Historical images stay as records and are not rescanned.
+
+**Upgrading.** Existing inventories are backfilled on first reconcile: `lastSeen` comes from the last scan (or creation time) for images without pods. Images that were inactive but are inside the grace window become Idle and are scanned again, so expect a one-time burst of rescans after the upgrade (`--scan-cooldown` spaces them out).
+
+Notes: an override must be between 1h and 3650d (or `never`); anything else is ignored. The longest gap among the last 8 runs sets the observed cadence, so one long outage raises the grace window to twice that gap (up to the cap). Heimdall now also watches Jobs, ReplicaSets (metadata only) and CronJobs cluster-wide to find the owning workload.
+
 ## Metrics
 
 Besides the standard controller-runtime metrics:
 
 | Metric | Type | Labels |
 | --- | --- | --- |
-| `heimdall_scans_total` | counter | `result` = `success` \| `error` |
+| `heimdall_scans_total` | counter | `result` = `success` \| `error` (active and idle images only) |
+| `heimdall_stale_scans_total` | counter | `result` = `success` \| `error` (stale images) |
+| `heimdall_images` | gauge | `state` = `active` \| `idle` \| `stale` \| `historical` |
 | `heimdall_scan_duration_seconds` | histogram | |
 | `heimdall_alerts_total` | counter | `result` = `sent` \| `error` |
 | `heimdall_image_vulnerabilities` | gauge | `inventory`, `image`, `severity` |
@@ -194,6 +218,12 @@ Besides the standard controller-runtime metrics:
 | `--scan-interval` | | `1h` | Rescan cadence per digest |
 | `--scan-timeout` | | `10m` | Upper bound per scan |
 | `--scan-cooldown` | | `30s` | Pause between consecutive scans |
+| `--stale-after` | | `720h` | Base grace window before an unused image is stale |
+| `--max-stale-after` | | `8760h` | Cap on a computed grace window |
+| `--grace-multiplier` | | `2` | Grace as a multiple of schedule interval or observed cadence |
+| `--stale-scan-interval` | | `168h` | Rescan cadence for stale images |
+| `--historical-after` | | `2160h` | Stale this long before leaving the vulnerability metrics |
+| `--sla-critical` / `--sla-high` | | `168h` / `720h` | CVE-resolution SLA for fixable findings |
 | `--scan-concurrency` | | `1` | Inventory records reconciled in parallel; Trivy scans always run one at a time |
 | `--slack-webhook-url` | `HEIMDALL_SLACK_WEBHOOK` | | Slack incoming webhook URL; empty disables alerts |
 | `--min-severity` | `HEIMDALL_MIN_SEVERITY` | `HIGH` | Minimum severity for alerts |
