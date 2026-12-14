@@ -284,6 +284,9 @@ var cleanupBackoff = wait.Backoff{Steps: 8, Duration: 10 * time.Millisecond, Fac
 // right after the update can still show the old pod list and skip deactivation.
 // An inventory that is active with no pods is repaired here too.
 func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string, key types.NamespacedName, currentUID string) error {
+	var deactivatedInv heimdallv1alpha1.ImageInventory
+	wasDeactivated := false
+
 	err := retry.RetryOnConflict(cleanupBackoff, func() error {
 		var inv heimdallv1alpha1.ImageInventory
 		if err := r.Get(ctx, types.NamespacedName{Name: name}, &inv); err != nil {
@@ -298,6 +301,7 @@ func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string,
 		}
 		if len(filtered) != len(inv.Spec.Pods) {
 			inv.Spec.Pods = filtered
+			inv.Spec.Workloads = pruneWorkloads(inv.Spec.Workloads, inv.Spec.Pods)
 			if err := r.Update(ctx, &inv); err != nil {
 				return err
 			}
@@ -312,17 +316,45 @@ func (r *PodReconciler) removePodFromInventory(ctx context.Context, name string,
 			Reason:  "NoPodsRunningImage",
 			Message: "last pod using this image was deleted",
 		})
-		return r.Status().Update(ctx, &inv)
+		if err := r.Status().Update(ctx, &inv); err != nil {
+			return err
+		}
+		// Capture in-memory copy before the informer cache can diverge.
+		deactivatedInv = inv
+		wasDeactivated = true
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("update inventory %s on pod delete: %w", name, err)
 	}
-	// Best-effort: check if this deactivation was due to an image upgrade.
-	var inv heimdallv1alpha1.ImageInventory
-	if getErr := r.Get(ctx, types.NamespacedName{Name: name}, &inv); getErr == nil && !inv.Status.Active {
-		r.markSupersededIfUpgraded(ctx, &inv)
+	if wasDeactivated {
+		r.markSupersededIfUpgraded(ctx, &deactivatedInv)
 	}
 	return nil
+}
+
+// pruneWorkloads removes WorkloadRef entries that are no longer referenced by
+// any of the remaining pods. When pods is empty all workloads are cleared.
+// When pods remain, workloads whose namespace has no remaining pod are removed
+// (conservative: accepts minor staleness for entries within active namespaces).
+func pruneWorkloads(workloads []heimdallv1alpha1.WorkloadRef, pods []heimdallv1alpha1.PodRef) []heimdallv1alpha1.WorkloadRef {
+	if len(workloads) == 0 {
+		return workloads
+	}
+	if len(pods) == 0 {
+		return nil
+	}
+	activeNS := make(map[string]struct{}, len(pods))
+	for _, p := range pods {
+		activeNS[p.Namespace] = struct{}{}
+	}
+	out := workloads[:0]
+	for _, w := range workloads {
+		if _, ok := activeNS[w.Namespace]; ok {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func setCondition(existing []metav1.Condition, c metav1.Condition) []metav1.Condition {
@@ -356,7 +388,7 @@ func safeRepoLabel(repo string) string {
 	// Label values: max 63 chars, must match [a-z0-9A-Z][a-z0-9A-Z._-]*.
 	// Use a short hash to keep it DNS-safe.
 	sum := sha1.Sum([]byte(repo))
-	return hex.EncodeToString(sum[:8])
+	return hex.EncodeToString(sum[:])
 }
 
 // imageRepository returns the registry+repo component of an image reference,
@@ -417,6 +449,16 @@ func (r *PodReconciler) markSupersededIfUpgraded(ctx context.Context, inv *heimd
 	}
 	logger := log.FromContext(ctx)
 
+	// Build the set of namespaces the deactivated pods were running in.
+	activeNS := make(map[string]struct{}, len(inv.Spec.Pods))
+	for _, p := range inv.Spec.Pods {
+		activeNS[p.Namespace] = struct{}{}
+	}
+	// Also accept workload namespaces for cases where pods list was already cleared.
+	for _, w := range inv.Spec.Workloads {
+		activeNS[w.Namespace] = struct{}{}
+	}
+
 	var all heimdallv1alpha1.ImageInventoryList
 	if err := r.List(ctx, &all); err != nil {
 		logger.Error(err, "list inventories for upgrade detection")
@@ -435,6 +477,25 @@ func (r *PodReconciler) markSupersededIfUpgraded(ctx context.Context, inv *heimd
 		if !candidate.Status.Active {
 			continue
 		}
+		// Only accept a successor that shares at least one namespace context.
+		shared := false
+		for _, p := range candidate.Spec.Pods {
+			if _, ok := activeNS[p.Namespace]; ok {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			for _, w := range candidate.Spec.Workloads {
+				if _, ok := activeNS[w.Namespace]; ok {
+					shared = true
+					break
+				}
+			}
+		}
+		if !shared {
+			continue
+		}
 		successorRef = candidate.Spec.ImageRef
 		break
 	}
@@ -443,21 +504,21 @@ func (r *PodReconciler) markSupersededIfUpgraded(ctx context.Context, inv *heimd
 	}
 
 	reportName := reportNameForDigest(inv.Spec.ImageDigest)
-	var report heimdallv1alpha1.VulnerabilityReport
-	if err := r.Get(ctx, types.NamespacedName{Name: reportName}, &report); err != nil {
-		if !apierrors.IsNotFound(err) {
-			logger.Error(err, "get vuln report for supersede", "report", reportName)
+	if retryErr := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var report heimdallv1alpha1.VulnerabilityReport
+		if err := r.Get(ctx, types.NamespacedName{Name: reportName}, &report); err != nil {
+			return client.IgnoreNotFound(err)
 		}
+		if report.Spec.SupersededBy != "" {
+			return nil // already marked; treat as success
+		}
+		now := metav1.Now()
+		report.Spec.SupersededBy = successorRef
+		report.Spec.SupersededAt = &now
+		return r.Update(ctx, &report)
+	}); retryErr != nil {
+		logger.Error(retryErr, "mark vuln report superseded", "report", reportName)
 		return
-	}
-	if report.Spec.SupersededBy != "" {
-		return // already marked
-	}
-	now := metav1.Now()
-	report.Spec.SupersededBy = successorRef
-	report.Spec.SupersededAt = &now
-	if err := r.Update(ctx, &report); err != nil {
-		logger.Error(err, "mark vuln report superseded", "report", reportName)
 	}
 	logger.Info("marked report superseded by upgrade", "report", reportName, "supersededBy", successorRef)
 }
