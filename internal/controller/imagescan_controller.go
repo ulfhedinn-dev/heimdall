@@ -29,6 +29,7 @@ import (
 	"github.com/ulfhedinn-dev/heimdall/internal/alert"
 	"github.com/ulfhedinn-dev/heimdall/internal/registry"
 	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
+	"github.com/ulfhedinn-dev/heimdall/internal/staleness"
 )
 
 // ImageScanReconciler reconciles ImageInventory objects by triggering a
@@ -52,6 +53,14 @@ type ImageScanReconciler struct {
 	// Clock is overridable for tests. Zero means time.Now.
 	Clock func() time.Time
 
+	// Staleness holds the grace-window and SLA rules. A zero value means
+	// staleness.DefaultConfig.
+	Staleness staleness.Config
+
+	// StaleScanInterval is how often an image that is no longer in use is
+	// rescanned. Zero means 7 days.
+	StaleScanInterval time.Duration
+
 	inflight sync.Map // digest -> struct{}
 }
 
@@ -70,14 +79,26 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if inv.Spec.ImageDigest == "" {
 		return ctrl.Result{}, nil
 	}
-	// Images no longer used by any pod are kept as history but not rescanned.
-	// A new pod using the digest adds a ref, which triggers a reconcile.
-	if len(inv.Spec.Pods) == 0 {
+	// Without a running pod an image is Idle (seen within its grace window, so
+	// it is expected to run again and is scanned as usual) or Stale (scanned
+	// rarely and left out of the scan metrics). Historical images only stay as
+	// records. A new pod using the digest triggers a reconcile.
+	ev, err := r.evaluate(ctx, &inv)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if ev.historical {
 		forgetFindings(&inv)
 		return ctrl.Result{}, nil
 	}
-	if !r.isDue(&inv) {
-		return ctrl.Result{RequeueAfter: r.requeueAfter(&inv)}, nil
+	stale := ev.res.State == staleness.Stale
+	interval := r.Interval
+	if stale {
+		interval = r.staleScanInterval()
+	}
+	if !r.isDueFor(&inv, interval) {
+		recordStatusFindings(&inv)
+		return ctrl.Result{RequeueAfter: ev.requeue(r.requeueAfterFor(&inv, interval))}, nil
 	}
 
 	// Avoid duplicate concurrent scans for the same digest.
@@ -109,12 +130,14 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		Auth:        auth,
 		Timeout:     timeout,
 	})
-	scanDuration.Observe(time.Since(start).Seconds())
+	if !stale {
+		scanDuration.Observe(time.Since(start).Seconds())
+	}
 	if err != nil {
-		scansTotal.WithLabelValues("error").Inc()
+		countScan(stale, "error")
 		return r.markError(ctx, &inv, err)
 	}
-	scansTotal.WithLabelValues("success").Inc()
+	countScan(stale, "success")
 
 	newFindings, err := r.upsertReport(ctx, &inv, report)
 	if err != nil {
@@ -141,8 +164,8 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
-	logger.Info("scan complete", "image", inv.Spec.ImageRef, "findings", len(report.Findings), "new", len(newFindings))
-	return ctrl.Result{RequeueAfter: r.Interval}, nil
+	logger.Info("scan complete", "image", inv.Spec.ImageRef, "findings", len(report.Findings), "new", len(newFindings), "state", ev.res.State)
+	return ctrl.Result{RequeueAfter: ev.requeue(interval)}, nil
 }
 
 // SetupWithManager wires the reconciler.
@@ -168,18 +191,26 @@ func (r *ImageScanReconciler) now() time.Time {
 }
 
 func (r *ImageScanReconciler) isDue(inv *heimdallv1alpha1.ImageInventory) bool {
+	return r.isDueFor(inv, r.Interval)
+}
+
+func (r *ImageScanReconciler) isDueFor(inv *heimdallv1alpha1.ImageInventory, interval time.Duration) bool {
 	if inv.Status.LastScannedAt == nil {
 		return true
 	}
-	return r.now().Sub(inv.Status.LastScannedAt.Time) >= r.Interval
+	return r.now().Sub(inv.Status.LastScannedAt.Time) >= interval
 }
 
 func (r *ImageScanReconciler) requeueAfter(inv *heimdallv1alpha1.ImageInventory) time.Duration {
+	return r.requeueAfterFor(inv, r.Interval)
+}
+
+func (r *ImageScanReconciler) requeueAfterFor(inv *heimdallv1alpha1.ImageInventory, interval time.Duration) time.Duration {
 	if inv.Status.LastScannedAt == nil {
 		return 0
 	}
 	elapsed := r.now().Sub(inv.Status.LastScannedAt.Time)
-	remaining := r.Interval - elapsed
+	remaining := interval - elapsed
 	if remaining < time.Minute {
 		return time.Minute
 	}
@@ -384,7 +415,11 @@ func (r *ImageScanReconciler) markError(ctx context.Context, inv *heimdallv1alph
 	}
 	// The error is recorded on the inventory; retry on the normal schedule
 	// rather than hammering a registry that is failing.
-	return ctrl.Result{RequeueAfter: r.Interval}, nil
+	interval := r.Interval
+	if inv.Status.State == heimdallv1alpha1.StateStale {
+		interval = r.staleScanInterval()
+	}
+	return ctrl.Result{RequeueAfter: interval}, nil
 }
 
 func reportNameForDigest(digest string) string {

@@ -37,6 +37,12 @@ spec:
     - jsonPath: .status.highCount
       name: High
       type: integer
+    - jsonPath: .status.state
+      name: State
+      type: string
+    - jsonPath: .status.lastSeen
+      name: LastSeen
+      type: date
     - jsonPath: .status.lastScannedAt
       name: LastScan
       type: date
@@ -226,6 +232,33 @@ spec:
                 description: CriticalCount is the number of CRITICAL findings in the
                   most recent scan.
                 type: integer
+              exposure:
+                description: Exposure tracks the CVE-resolution SLA for findings that
+                  have a fix.
+                properties:
+                  slaBreached:
+                    description: SLABreached is true when a fixable finding is older
+                      than its SLA.
+                    type: boolean
+                  slaStartedAt:
+                    description: |-
+                      SLAStartedAt is when the SLA timer of the finding closest to (or past)
+                      its deadline started: that finding's first detection. It is never reset.
+                    format: date-time
+                    type: string
+                required:
+                - slaBreached
+                type: object
+              firstSeen:
+                description: FirstSeen is when a pod was first observed using this
+                  image.
+                format: date-time
+                type: string
+              graceWindow:
+                description: |-
+                  GraceWindow is how long the image may go unseen before it becomes Stale.
+                  Unset when the image is pinned with the "never" override.
+                type: string
               highCount:
                 description: HighCount is the number of HIGH findings in the most
                   recent scan.
@@ -238,6 +271,35 @@ spec:
                   scan attempt.
                 format: date-time
                 type: string
+              lastSeen:
+                description: LastSeen is the last time a pod was observed using this
+                  image.
+                format: date-time
+                type: string
+              lastSeenWorkload:
+                description: |-
+                  LastSeenWorkload is the top-level owner (for example a CronJob or
+                  Deployment) of the pod where the image was last seen.
+                properties:
+                  kind:
+                    description: Kind is the owner resource kind (e.g. ReplicaSet,
+                      StatefulSet, DaemonSet, Job).
+                    type: string
+                  name:
+                    description: Name is the name of the owner.
+                    type: string
+                  namespace:
+                    description: Namespace of the owning workload.
+                    type: string
+                  uid:
+                    description: UID of the owning workload.
+                    type: string
+                required:
+                - kind
+                - name
+                - namespace
+                - uid
+                type: object
               lowCount:
                 description: LowCount is the number of LOW findings in the most recent
                   scan.
@@ -253,6 +315,35 @@ spec:
                 - Clean
                 - Vulnerable
                 - Error
+                type: string
+              sightings:
+                description: |-
+                  Sightings holds the start times of the most recent runs (transitions from
+                  no pods to at least one pod), oldest first. The observed cadence of
+                  periodic workloads is derived from the gaps between them.
+                items:
+                  format: date-time
+                  type: string
+                type: array
+              staleAfterOverride:
+                description: |-
+                  StaleAfterOverride is the raw value of the
+                  heimdall.ulfhedinn.dev/stale-after annotation last seen on a pod.
+                type: string
+              staleSince:
+                description: StaleSince is when the image became Stale. Unset while
+                  Active or Idle.
+                format: date-time
+                type: string
+              state:
+                description: |-
+                  State is Active (a pod runs the image), Idle (no pod, but seen within
+                  the grace window, so it is expected to run again) or Stale (not seen for
+                  longer than the grace window).
+                enum:
+                - Active
+                - Idle
+                - Stale
                 type: string
             required:
             - active
