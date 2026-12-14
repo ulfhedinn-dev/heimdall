@@ -8,6 +8,13 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch]
+  # Workload owners, to find the CronJob behind a pod and its schedule.
+  - apiGroups: ["batch"]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: ["apps"]
+    resources: [replicasets]
+    verbs: [get, list, watch]
   # imagePullSecrets are read on demand (not cached or watched).
   - apiGroups: [""]
     resources: [secrets]

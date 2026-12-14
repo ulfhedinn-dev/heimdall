@@ -110,6 +110,26 @@ scan:
   # Inventory records reconciled in parallel (does not parallelize scans).
   concurrency: 1
 
+# Images without a running pod (CronJob, batch and other periodic workloads)
+# stay "Idle" and are scanned as usual until they have gone unseen for the grace
+# window; after that they are "Stale": still listed, rescanned rarely, and left
+# out of heimdall_scans_total.
+staleness:
+  # Grace window. Extended automatically to twice the CronJob schedule interval
+  # or twice the observed gap between runs, whichever is longer.
+  staleAfterHours: 720
+  # Upper bound for the computed grace window.
+  maxStaleAfterHours: 8760
+  graceMultiplier: 2
+  # Rescan cadence for stale images.
+  staleScanIntervalHours: 168
+  # A stale image leaves the vulnerability metrics after this long. Seeing it
+  # again restarts the timer.
+  historicalAfterHours: 2160
+  # CVE-resolution SLAs for findings that have a fix.
+  slaCriticalHours: 168
+  slaHighHours: 720
+
 trivy:
   cacheDir: /var/cache/heimdall/trivy
   offline: false       # skip DB updates (needs a pre-populated cache)
