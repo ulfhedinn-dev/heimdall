@@ -354,9 +354,11 @@ func TestImageScanReconcilerRecordsErrors(t *testing.T) {
 	}
 }
 
-func TestImageScanReconcilerSkipsUnusedAndMissing(t *testing.T) {
+func TestImageScanReconcilerSkipsHistoricalAndMissing(t *testing.T) {
 	ctx := context.Background()
+	// No pods and no sighting for far longer than the grace and age-out windows.
 	inv := testInventory(0)
+	inv.CreationTimestamp = metav1.Time{Time: time.Now().Add(-2 * 365 * 24 * time.Hour)}
 	c := newClient(t, inv)
 	sc := &fakeScanner{}
 	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Interval: time.Hour}
@@ -366,7 +368,7 @@ func TestImageScanReconcilerSkipsUnusedAndMissing(t *testing.T) {
 		}
 	}
 	if sc.calls != 0 {
-		t.Fatalf("scanned an image with no pods")
+		t.Fatalf("scanned a historical image")
 	}
 }
 
