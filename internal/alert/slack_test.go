@@ -151,3 +151,35 @@ func TestNotifyKeepsSameCVEInDifferentPackages(t *testing.T) {
 		t.Fatalf("payloads = %+v", hook.payloads)
 	}
 }
+
+// A failed POST must not mark findings as announced, otherwise the retry is
+// silently deduplicated and the alert is lost.
+func TestNotifyRetriesAfterFailedSend(t *testing.T) {
+	hook := &webhook{status: http.StatusInternalServerError}
+	srv := httptest.NewServer(hook)
+	defer srv.Close()
+	a := NewSlackAlerter(srv.URL, heimdallv1alpha1.SeverityCritical)
+	rep := testReport(scanner.Finding{VulnID: "CVE-1", Severity: scanner.SeverityCritical, PackageName: "openssl"})
+
+	if err := a.Notify(context.Background(), rep); err == nil {
+		t.Fatal("expected error from failing webhook")
+	}
+	hook.mu.Lock()
+	hook.status = 0
+	hook.mu.Unlock()
+	if err := a.Notify(context.Background(), rep); err != nil {
+		t.Fatal(err)
+	}
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+	if len(hook.payloads) != 2 {
+		t.Fatalf("payloads = %d, want 2 (retry after failure)", len(hook.payloads))
+	}
+	// And a successful send is still deduplicated.
+	hook.mu.Unlock()
+	_ = a.Notify(context.Background(), rep)
+	hook.mu.Lock()
+	if len(hook.payloads) != 2 {
+		t.Fatalf("payloads = %d after success, want dedup", len(hook.payloads))
+	}
+}
