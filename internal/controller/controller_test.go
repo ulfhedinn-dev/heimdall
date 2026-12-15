@@ -476,3 +476,71 @@ func TestImageScanReconcilerRetriesFailedAlert(t *testing.T) {
 		t.Fatalf("alert repeated after success: %d", len(al.reports))
 	}
 }
+
+// A persistently failing alert must not turn into a rescan loop: retries wait
+// for an exponentially growing backoff and the scanner is not called in between.
+func TestImageScanReconcilerFailedAlertBacksOff(t *testing.T) {
+	ctx := context.Background()
+	inv := testInventory(1)
+	c := newClient(t, inv)
+	sc := &fakeScanner{findings: []scanner.Finding{{VulnID: "CVE-1", Severity: scanner.SeverityCritical, PackageName: "openssl"}}}
+	al := &flakyAlerter{fail: true}
+	now := time.Now()
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Alerter: al, Interval: 24 * time.Hour, Clock: func() time.Time { return now }}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: inv.Name}}
+
+	res, err := r.Reconcile(ctx, req)
+	if err != nil || res.RequeueAfter != time.Minute {
+		t.Fatalf("first failure: res=%+v err=%v, want 1m", res, err)
+	}
+	// Immediate re-reconcile (e.g. triggered by the inventory status write).
+	for i := 0; i < 3; i++ {
+		res, err = r.Reconcile(ctx, req)
+		if err != nil || res.RequeueAfter <= 0 || res.RequeueAfter > time.Minute {
+			t.Fatalf("within backoff: res=%+v err=%v", res, err)
+		}
+	}
+	if sc.calls != 1 || len(al.reports) != 1 {
+		t.Fatalf("scans=%d alerts=%d, want 1 and 1 within backoff", sc.calls, len(al.reports))
+	}
+
+	now = now.Add(time.Minute)
+	res, err = r.Reconcile(ctx, req)
+	if err != nil || res.RequeueAfter != 2*time.Minute || sc.calls != 2 || len(al.reports) != 2 {
+		t.Fatalf("second failure: res=%+v err=%v scans=%d alerts=%d, want 2m backoff", res, err, sc.calls, len(al.reports))
+	}
+}
+
+// If the findings disappear while an alert is pending, the marker is dropped
+// instead of forcing a rescan on every reconcile.
+func TestImageScanReconcilerClearsPendingWhenNothingToAnnounce(t *testing.T) {
+	ctx := context.Background()
+	inv := testInventory(1)
+	c := newClient(t, inv)
+	sc := &fakeScanner{findings: []scanner.Finding{{VulnID: "CVE-1", Severity: scanner.SeverityCritical, PackageName: "openssl"}}}
+	al := &flakyAlerter{fail: true}
+	now := time.Now()
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Alerter: al, Interval: 24 * time.Hour, Clock: func() time.Time { return now }}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: inv.Name}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	sc.findings = nil
+	now = now.Add(time.Minute)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var report heimdallv1alpha1.VulnerabilityReport
+	if err := c.Get(ctx, types.NamespacedName{Name: reportNameForDigest(digestA)}, &report); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := report.Annotations[alertPendingAnnotation]; ok {
+		t.Fatalf("alert-pending still set: %v", report.Annotations)
+	}
+	calls := sc.calls
+	now = now.Add(time.Minute)
+	if _, err := r.Reconcile(ctx, req); err != nil || sc.calls != calls {
+		t.Fatalf("rescanned after pending cleared: calls %d -> %d err=%v", calls, sc.calls, err)
+	}
+}

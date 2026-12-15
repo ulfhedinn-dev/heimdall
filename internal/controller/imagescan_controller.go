@@ -89,6 +89,9 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 	if ev.historical {
 		forgetFindings(&inv)
+		if err := r.clearAlertPending(ctx, &inv); err != nil {
+			logger.Error(err, "clear alert-pending annotation")
+		}
 		return ctrl.Result{}, nil
 	}
 	stale := ev.res.State == staleness.Stale
@@ -96,10 +99,14 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if stale {
 		interval = r.staleScanInterval()
 	}
-	pendingAlert := r.alertPending(ctx, &inv)
-	if !pendingAlert && !r.isDueFor(&inv, interval) {
+	alertSt := r.alertState(ctx, &inv)
+	if !alertSt.due && !r.isDueFor(&inv, interval) {
 		recordStatusFindings(&inv)
-		return ctrl.Result{RequeueAfter: ev.requeue(r.requeueAfterFor(&inv, interval))}, nil
+		requeue := r.requeueAfterFor(&inv, interval)
+		if alertSt.pending && alertSt.wait < requeue {
+			requeue = alertSt.wait
+		}
+		return ctrl.Result{RequeueAfter: ev.requeue(requeue)}, nil
 	}
 
 	// Avoid duplicate concurrent scans for the same digest.
@@ -157,16 +164,20 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		alertReport := *report
 		alertReport.Findings = newFindings
 		if alertErr := r.Alerter.Notify(ctx, &alertReport); alertErr != nil {
-			// The report keeps its alert-pending annotation, so the next
-			// reconcile retries even though the findings are already stored.
+			// The report keeps its alert-pending annotation, so a later
+			// reconcile retries (with backoff) even though the findings are
+			// already stored.
 			alertsTotal.WithLabelValues("error").Inc()
-			logger.Error(alertErr, "alert dispatch, will retry", "retryIn", alertRetryDelay)
-			return ctrl.Result{RequeueAfter: alertRetryDelay}, nil
+			delay := r.recordAlertFailure(ctx, &inv)
+			logger.Error(alertErr, "alert dispatch, will retry", "retryIn", delay)
+			return ctrl.Result{RequeueAfter: delay}, nil
 		}
 		alertsTotal.WithLabelValues("sent").Inc()
-		if err := r.clearAlertPending(ctx, &inv); err != nil {
-			logger.Error(err, "clear alert-pending annotation")
-		}
+	}
+	// Delivered, or nothing left to announce (e.g. the CVEs were fixed while
+	// an alert was pending): drop any pending marker.
+	if err := r.clearAlertPending(ctx, &inv); err != nil {
+		logger.Error(err, "clear alert-pending annotation")
 	}
 
 	logger.Info("scan complete", "image", inv.Spec.ImageRef, "findings", len(report.Findings), "new", len(newFindings), "state", ev.res.State)
@@ -333,18 +344,75 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 // stored but not yet delivered to the alerter.
 const alertPendingAnnotation = "heimdall.ulfhedinn.dev/alert-pending"
 
-// alertRetryDelay is how soon a failed alert is retried.
-const alertRetryDelay = time.Minute
+// Bookkeeping for retrying a failed alert with exponential backoff.
+const (
+	alertAttemptsAnnotation    = "heimdall.ulfhedinn.dev/alert-attempts"
+	alertLastAttemptAnnotation = "heimdall.ulfhedinn.dev/alert-last-attempt"
+	alertMinBackoff            = time.Minute
+	alertMaxBackoff            = time.Hour
+)
 
-func (r *ImageScanReconciler) alertPending(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) bool {
+// alertBackoff is the wait after the given number of failed attempts: 1m, 2m,
+// 4m ... capped at 1h.
+func alertBackoff(attempts int) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	if attempts > 7 {
+		return alertMaxBackoff
+	}
+	d := alertMinBackoff << (attempts - 1)
+	if d > alertMaxBackoff {
+		return alertMaxBackoff
+	}
+	return d
+}
+
+type alertState struct {
+	pending bool
+	due     bool          // pending and its backoff has elapsed
+	wait    time.Duration // time until due when pending and not due
+}
+
+func (r *ImageScanReconciler) alertState(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) alertState {
 	if r.Alerter == nil {
-		return false
+		return alertState{}
 	}
 	var report heimdallv1alpha1.VulnerabilityReport
 	if err := r.Get(ctx, types.NamespacedName{Name: reportNameForDigest(inv.Spec.ImageDigest)}, &report); err != nil {
-		return false
+		return alertState{}
 	}
-	return report.Annotations[alertPendingAnnotation] == "true"
+	if report.Annotations[alertPendingAnnotation] != "true" {
+		return alertState{}
+	}
+	attempts, _ := strconv.Atoi(report.Annotations[alertAttemptsAnnotation])
+	last, err := time.Parse(time.RFC3339, report.Annotations[alertLastAttemptAnnotation])
+	if attempts < 1 || err != nil {
+		return alertState{pending: true, due: true}
+	}
+	if remaining := alertBackoff(attempts) - r.now().Sub(last); remaining > 0 {
+		return alertState{pending: true, wait: remaining}
+	}
+	return alertState{pending: true, due: true}
+}
+
+// recordAlertFailure bumps the attempt counter on the report and returns the
+// delay before the next attempt.
+func (r *ImageScanReconciler) recordAlertFailure(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) time.Duration {
+	var report heimdallv1alpha1.VulnerabilityReport
+	if err := r.Get(ctx, types.NamespacedName{Name: reportNameForDigest(inv.Spec.ImageDigest)}, &report); err != nil {
+		return alertMinBackoff
+	}
+	attempts, _ := strconv.Atoi(report.Annotations[alertAttemptsAnnotation])
+	attempts++
+	patch := client.MergeFrom(report.DeepCopy())
+	if report.Annotations == nil {
+		report.Annotations = map[string]string{}
+	}
+	report.Annotations[alertAttemptsAnnotation] = strconv.Itoa(attempts)
+	report.Annotations[alertLastAttemptAnnotation] = r.now().UTC().Format(time.RFC3339)
+	_ = r.Patch(ctx, &report, patch)
+	return alertBackoff(attempts)
 }
 
 func (r *ImageScanReconciler) clearAlertPending(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) error {
@@ -357,6 +425,8 @@ func (r *ImageScanReconciler) clearAlertPending(ctx context.Context, inv *heimda
 	}
 	patch := client.MergeFrom(report.DeepCopy())
 	delete(report.Annotations, alertPendingAnnotation)
+	delete(report.Annotations, alertAttemptsAnnotation)
+	delete(report.Annotations, alertLastAttemptAnnotation)
 	return r.Patch(ctx, &report, patch)
 }
 
