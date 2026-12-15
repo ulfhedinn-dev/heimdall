@@ -96,7 +96,8 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if stale {
 		interval = r.staleScanInterval()
 	}
-	if !r.isDueFor(&inv, interval) {
+	pendingAlert := r.alertPending(ctx, &inv)
+	if !pendingAlert && !r.isDueFor(&inv, interval) {
 		recordStatusFindings(&inv)
 		return ctrl.Result{RequeueAfter: ev.requeue(r.requeueAfterFor(&inv, interval))}, nil
 	}
@@ -156,11 +157,15 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		alertReport := *report
 		alertReport.Findings = newFindings
 		if alertErr := r.Alerter.Notify(ctx, &alertReport); alertErr != nil {
-			// Alert failures are logged, not fatal.
+			// The report keeps its alert-pending annotation, so the next
+			// reconcile retries even though the findings are already stored.
 			alertsTotal.WithLabelValues("error").Inc()
-			logger.Error(alertErr, "alert dispatch")
-		} else {
-			alertsTotal.WithLabelValues("sent").Inc()
+			logger.Error(alertErr, "alert dispatch, will retry", "retryIn", alertRetryDelay)
+			return ctrl.Result{RequeueAfter: alertRetryDelay}, nil
+		}
+		alertsTotal.WithLabelValues("sent").Inc()
+		if err := r.clearAlertPending(ctx, &inv); err != nil {
+			logger.Error(err, "clear alert-pending annotation")
 		}
 	}
 
@@ -283,6 +288,16 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 			existing[findingKey(f.VulnID, f.PackageName)] = f.FirstSeen
 		}
 		newFindings = newFindingsSince(rep.Findings, existing)
+		if report.Annotations[alertPendingAnnotation] == "true" {
+			// An earlier alert was not delivered: announce everything again.
+			newFindings = newFindingsSince(rep.Findings, nil)
+		}
+		if r.Alerter != nil && len(newFindings) > 0 {
+			if report.Annotations == nil {
+				report.Annotations = map[string]string{}
+			}
+			report.Annotations[alertPendingAnnotation] = "true"
+		}
 		stored, dropped := capFindings(rep.Findings, maxStoredFindings)
 		report.Spec.Findings = toAPIFindings(stored, existing)
 		if dropped > 0 {
@@ -312,6 +327,37 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 		},
 	}
 	return newFindings, r.Status().Update(ctx, report)
+}
+
+// alertPendingAnnotation marks a VulnerabilityReport whose new findings were
+// stored but not yet delivered to the alerter.
+const alertPendingAnnotation = "heimdall.ulfhedinn.dev/alert-pending"
+
+// alertRetryDelay is how soon a failed alert is retried.
+const alertRetryDelay = time.Minute
+
+func (r *ImageScanReconciler) alertPending(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) bool {
+	if r.Alerter == nil {
+		return false
+	}
+	var report heimdallv1alpha1.VulnerabilityReport
+	if err := r.Get(ctx, types.NamespacedName{Name: reportNameForDigest(inv.Spec.ImageDigest)}, &report); err != nil {
+		return false
+	}
+	return report.Annotations[alertPendingAnnotation] == "true"
+}
+
+func (r *ImageScanReconciler) clearAlertPending(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) error {
+	var report heimdallv1alpha1.VulnerabilityReport
+	if err := r.Get(ctx, types.NamespacedName{Name: reportNameForDigest(inv.Spec.ImageDigest)}, &report); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if _, ok := report.Annotations[alertPendingAnnotation]; !ok {
+		return nil
+	}
+	patch := client.MergeFrom(report.DeepCopy())
+	delete(report.Annotations, alertPendingAnnotation)
+	return r.Patch(ctx, &report, patch)
 }
 
 // maxStoredFindings keeps a VulnerabilityReport well below etcd's ~1.5 MiB

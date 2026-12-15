@@ -420,3 +420,59 @@ func TestCapFindings(t *testing.T) {
 		t.Fatalf("under limit: out=%d dropped=%d", len(out), dropped)
 	}
 }
+
+type flakyAlerter struct {
+	recordingAlerter
+	fail bool
+}
+
+func (a *flakyAlerter) Notify(ctx context.Context, r *scanner.Report) error {
+	if a.fail {
+		a.mu.Lock()
+		a.reports = append(a.reports, r)
+		a.mu.Unlock()
+		return errors.New("slack down")
+	}
+	return a.recordingAlerter.Notify(ctx, r)
+}
+
+// Findings are persisted before alerting, so a failed alert must be retried
+// from durable state instead of being lost on the next scan.
+func TestImageScanReconcilerRetriesFailedAlert(t *testing.T) {
+	ctx := context.Background()
+	inv := testInventory(1)
+	c := newClient(t, inv)
+	sc := &fakeScanner{findings: []scanner.Finding{{VulnID: "CVE-1", Severity: scanner.SeverityCritical, PackageName: "openssl"}}}
+	al := &flakyAlerter{fail: true}
+	now := time.Now()
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Alerter: al, Interval: time.Hour, Clock: func() time.Time { return now }}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: inv.Name}}
+
+	res, err := r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > 5*time.Minute {
+		t.Fatalf("RequeueAfter = %v, want a short retry delay", res.RequeueAfter)
+	}
+
+	// Slack recovers; a retry well before the scan interval must deliver the
+	// finding even though it is already stored in the report.
+	al.fail = false
+	now = now.Add(time.Minute)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if len(al.reports) != 2 || len(al.reports[1].Findings) != 1 || al.reports[1].Findings[0].VulnID != "CVE-1" {
+		t.Fatalf("alerts = %+v", al.reports)
+	}
+
+	// Delivered: no further retries.
+	now = now.Add(time.Minute)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if len(al.reports) != 2 {
+		t.Fatalf("alert repeated after success: %d", len(al.reports))
+	}
+}

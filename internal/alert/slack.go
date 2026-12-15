@@ -97,7 +97,6 @@ func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report) error
 		if t, ok := s.notifiedAt[key]; ok && now.Sub(t) <= notifiedTTL {
 			continue
 		}
-		s.notifiedAt[key] = now
 		newOnes = append(newOnes, f)
 	}
 	s.mu.Unlock()
@@ -124,6 +123,14 @@ func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report) error
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("slack webhook returned HTTP %d", resp.StatusCode)
 	}
+
+	// Only record findings as announced once Slack accepted them, so a failed
+	// send is retried instead of being deduplicated away.
+	s.mu.Lock()
+	for _, f := range newOnes {
+		s.notifiedAt[report.ImageDigest+":"+f.VulnID+"|"+f.PackageName] = now
+	}
+	s.mu.Unlock()
 	return nil
 }
 
