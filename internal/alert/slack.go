@@ -24,6 +24,14 @@ type Alerter interface {
 	Notify(ctx context.Context, report *scanner.Report) error
 }
 
+// Forgetter is implemented by alerters that also deduplicate findings
+// themselves. Forget drops what they remember about a finding, so that it is
+// announced again if it becomes actionable later (for example after a
+// not-affected verdict is withdrawn).
+type Forgetter interface {
+	Forget(digest, vulnID, pkg string)
+}
+
 // Noop is an Alerter that discards notifications. Used when no webhook is
 // configured.
 type Noop struct{}
@@ -132,6 +140,13 @@ func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report) error
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+// Forget implements Forgetter.
+func (s *SlackAlerter) Forget(digest, vulnID, pkg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.notifiedAt, digest+":"+vulnID+"|"+pkg)
 }
 
 // slackPayload is the minimal subset of the Slack incoming webhook payload

@@ -110,6 +110,7 @@ func recordStatusFindings(inv *heimdallv1alpha1.ImageInventory) {
 		imageVulnerabilities.WithLabelValues(inv.Name, inv.Spec.ImageRef, string(sev)).Set(float64(n))
 	}
 	imageNotAffected.WithLabelValues(inv.Name, inv.Spec.ImageRef, "true").Set(float64(inv.Status.NotAffectedCount))
+	imageNotAffected.WithLabelValues(inv.Name, inv.Spec.ImageRef, "false").Set(float64(inv.Status.SuggestedNotAffectedCount))
 }
 
 // inventoryStateCollector exports heimdall_images, the number of inventory

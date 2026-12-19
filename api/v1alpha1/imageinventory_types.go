@@ -120,6 +120,12 @@ type ImageInventoryStatus struct {
 	// +optional
 	NotAffectedCount int `json:"notAffectedCount,omitempty"`
 
+	// SuggestedNotAffectedCount is the number of findings in the most recent
+	// scan with a NotAffected verdict that was only suggested. They are
+	// included in the severity counts.
+	// +optional
+	SuggestedNotAffectedCount int `json:"suggestedNotAffectedCount,omitempty"`
+
 	// Active is true when at least one pod is currently running this image.
 	Active bool `json:"active"`
 
