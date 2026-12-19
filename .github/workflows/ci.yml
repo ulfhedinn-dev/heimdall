@@ -156,9 +156,64 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  release:
+  # Gate between publishing the image and publishing the chart/release: pull
+  # what was actually pushed to GHCR for both architectures, check that the
+  # binary starts, and install the packaged chart into kind from that image.
+  smoke-published:
     runs-on: ubuntu-latest
     needs: [version, build-and-push]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Published image starts on amd64 and arm64
+        run: |
+          set -o pipefail
+          for platform in linux/amd64 linux/arm64; do
+            echo "=== $platform"
+            docker pull --platform "$platform" "$IMAGE:$VERSION"
+            docker run --rm --platform "$platform" "$IMAGE:$VERSION" --help 2>&1 | tee /tmp/help.txt
+            grep -q -- '-scan-interval' /tmp/help.txt
+          done
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.3
+      - uses: helm/kind-action@v1
+        with:
+          version: v0.33.0
+          cluster_name: smoke
+      - name: Packaged chart installs with the published image
+        run: |
+          docker pull --platform linux/amd64 "$IMAGE:$VERSION"
+          kind load docker-image "$IMAGE:$VERSION" --name smoke
+          helm package chart/heimdall --version "$VERSION" --app-version "$VERSION" --destination dist
+          helm install heimdall "dist/heimdall-${VERSION}.tgz" \
+            --namespace heimdall --create-namespace \
+            --set image.repository="$IMAGE" --set image.tag="$VERSION" \
+            --set image.pullPolicy=IfNotPresent \
+            --wait --timeout 5m
+          kubectl -n heimdall get pods
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl -n heimdall describe pods || true
+          kubectl -n heimdall logs deploy/heimdall --tail=200 || true
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [version, build-and-push, smoke-published]
     permissions:
       contents: write
       packages: write
