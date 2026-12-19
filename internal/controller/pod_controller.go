@@ -178,7 +178,7 @@ func extractDigest(imageID string) string {
 	}
 	digest := imageID[idx:]
 	// Trim anything after whitespace just in case.
-	if sp := strings.IndexAny(digest, " \\t\\n"); sp > 0 {
+	if sp := strings.IndexAny(digest, " \t\n"); sp > 0 {
 		digest = digest[:sp]
 	}
 	return digest
