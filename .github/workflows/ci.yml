@@ -171,6 +171,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Published image starts on amd64 and arm64
         run: |
+          set -o pipefail
           for platform in linux/amd64 linux/arm64; do
             echo "=== $platform"
             docker pull --platform "$platform" "$IMAGE:$VERSION"
