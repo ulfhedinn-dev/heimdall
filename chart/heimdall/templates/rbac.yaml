@@ -15,10 +15,17 @@ rules:
   - apiGroups: ["apps"]
     resources: [replicasets]
     verbs: [get, list, watch]
-  # imagePullSecrets are read on demand (not cached or watched).
+  # imagePullSecrets are read on demand (not cached or watched). With
+  # falsePositives.inspectSecrets, so are the Secrets a container reads.
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get]
+  {{- if ne .Values.falsePositives.mode "off" }}
+  # False-positive rules read the ConfigMaps a container uses, on demand.
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+  {{- end }}
   - apiGroups: ["heimdall.ulfhedinn.dev"]
     resources:
       - imageinventories
