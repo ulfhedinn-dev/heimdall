@@ -350,6 +350,12 @@ spec:
                 - Idle
                 - Stale
                 type: string
+              suggestedNotAffectedCount:
+                description: |-
+                  SuggestedNotAffectedCount is the number of findings in the most recent
+                  scan with a NotAffected verdict that was only suggested. They are
+                  included in the severity counts.
+                type: integer
             required:
             - active
             - criticalCount
