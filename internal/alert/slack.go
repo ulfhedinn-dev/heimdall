@@ -24,6 +24,14 @@ type Alerter interface {
 	Notify(ctx context.Context, report *scanner.Report) error
 }
 
+// Forgetter is implemented by alerters that also deduplicate findings
+// themselves. Forget drops what they remember about a finding, so that it is
+// announced again if it becomes actionable later (for example after a
+// not-affected verdict is withdrawn).
+type Forgetter interface {
+	Forget(digest, vulnID, pkg string)
+}
+
 // Noop is an Alerter that discards notifications. Used when no webhook is
 // configured.
 type Noop struct{}
@@ -134,6 +142,13 @@ func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report) error
 	return nil
 }
 
+// Forget implements Forgetter.
+func (s *SlackAlerter) Forget(digest, vulnID, pkg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.notifiedAt, digest+":"+vulnID+"|"+pkg)
+}
+
 // slackPayload is the minimal subset of the Slack incoming webhook payload
 // used by this alerter.
 type slackPayload struct {
@@ -178,7 +193,11 @@ func buildPayload(r *scanner.Report, findings []scanner.Finding, channel, userna
 		if fix == "" {
 			fix = "no fix"
 		}
-		lines = append(lines, fmt.Sprintf("• `%s` *%s* %s@%s → %s", f.VulnID, f.Severity, f.PackageName, f.Version, fix))
+		line := fmt.Sprintf("• `%s` *%s* %s@%s → %s", f.VulnID, f.Severity, f.PackageName, f.Version, fix)
+		if f.Suggested() {
+			line += fmt.Sprintf(" — _likely not affected_ (%s)", f.Assessment.Rule)
+		}
+		lines = append(lines, line)
 	}
 	if len(findings) > maxPreview {
 		lines = append(lines, fmt.Sprintf("…and %d more", len(findings)-maxPreview))

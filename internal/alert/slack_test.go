@@ -183,3 +183,19 @@ func TestNotifyRetriesAfterFailedSend(t *testing.T) {
 		t.Fatalf("payloads = %d after success, want dedup", len(hook.payloads))
 	}
 }
+
+func TestBuildPayloadMarksSuggestedNotAffected(t *testing.T) {
+	findings := []scanner.Finding{
+		{VulnID: "CVE-1", Severity: scanner.SeverityHigh, PackageName: "pgjdbc",
+			Assessment: &scanner.Assessment{Status: scanner.AssessmentNotAffected, Rule: "pgjdbc-CVE-1"}},
+		{VulnID: "CVE-2", Severity: scanner.SeverityHigh, PackageName: "zlib",
+			Assessment: &scanner.Assessment{Status: scanner.AssessmentUnknown, Rule: "zlib-CVE-2"}},
+	}
+	text := buildPayload(testReport(), findings, "", "", "").Attachments[0].Text
+	if !strings.Contains(text, "`CVE-1` *HIGH* pgjdbc@ → no fix — _likely not affected_ (pgjdbc-CVE-1)") {
+		t.Errorf("suggested verdict missing: %q", text)
+	}
+	if strings.Count(text, "likely not affected") != 1 {
+		t.Errorf("only the NotAffected suggestion should be marked: %q", text)
+	}
+}

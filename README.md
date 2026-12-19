@@ -183,7 +183,8 @@ Besides the standard controller-runtime metrics:
 | `heimdall_images` | gauge | `state` = `active` \| `idle` \| `stale` \| `historical` |
 | `heimdall_scan_duration_seconds` | histogram | |
 | `heimdall_alerts_total` | counter | `result` = `sent` \| `error` |
-| `heimdall_image_vulnerabilities` | gauge | `inventory`, `image`, `severity` |
+| `heimdall_image_vulnerabilities` | gauge | `inventory`, `image`, `severity` (findings retired as not affected are left out) |
+| `heimdall_image_findings_not_affected` | gauge | `inventory`, `image`, `applied` = `true` (retired) \| `false` (suggested only) |
 
 ## Architecture
 

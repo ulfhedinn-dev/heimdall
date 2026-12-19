@@ -308,6 +308,11 @@ spec:
                 description: MediumCount is the number of MEDIUM findings in the most
                   recent scan.
                 type: integer
+              notAffectedCount:
+                description: |-
+                  NotAffectedCount is the number of findings retired as not affected in
+                  the most recent scan. They are not included in the severity counts.
+                type: integer
               scanResult:
                 description: ScanResult is the summary of the most recent scan.
                 enum:
@@ -345,6 +350,12 @@ spec:
                 - Idle
                 - Stale
                 type: string
+              suggestedNotAffectedCount:
+                description: |-
+                  SuggestedNotAffectedCount is the number of findings in the most recent
+                  scan with a NotAffected verdict that was only suggested. They are
+                  included in the severity counts.
+                type: integer
             required:
             - active
             - criticalCount
@@ -437,6 +448,51 @@ spec:
                   description: Finding is a single vulnerability detected by a scanner
                     for an image.
                   properties:
+                    assessment:
+                      description: |-
+                        Assessment is Heimdall's verdict on whether the finding actually affects
+                        the image, set when a false-positive rule covers it.
+                      properties:
+                        applied:
+                          description: |-
+                            Applied is true when a NotAffected verdict retires the finding: it is
+                            left out of alerts and severity counts. When false the verdict is only a
+                            suggestion and the finding is handled as usual.
+                          type: boolean
+                        assessedAt:
+                          description: AssessedAt is when the verdict was reached.
+                          format: date-time
+                          type: string
+                        evidence:
+                          description: Evidence lists what was checked and found.
+                            Never contains secret values.
+                          items:
+                            type: string
+                          maxItems: 20
+                          type: array
+                        justification:
+                          description: Justification is the OpenVEX justification
+                            for a NotAffected verdict.
+                          type: string
+                        rule:
+                          description: Rule identifies the rule that produced the
+                            verdict.
+                          type: string
+                        ruleVersion:
+                          description: RuleVersion is bumped whenever the rule's logic
+                            changes.
+                          type: integer
+                        status:
+                          description: Status is the verdict.
+                          enum:
+                          - Affected
+                          - NotAffected
+                          - Unknown
+                          type: string
+                      required:
+                      - rule
+                      - status
+                      type: object
                     firstSeen:
                       description: FirstSeen is when this finding was first reported
                         by this operator.
@@ -533,6 +589,15 @@ spec:
                   low:
                     type: integer
                   medium:
+                    type: integer
+                  notAffected:
+                    description: NotAffected counts findings retired by an applied
+                      NotAffected verdict.
+                    type: integer
+                  suggestedNotAffected:
+                    description: |-
+                      SuggestedNotAffected counts findings with a NotAffected verdict that
+                      was only suggested (still alerted and counted per severity).
                     type: integer
                   unknown:
                     type: integer
