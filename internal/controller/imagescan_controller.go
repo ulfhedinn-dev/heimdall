@@ -61,7 +61,18 @@ type ImageScanReconciler struct {
 	// rescanned. Zero means 7 days.
 	StaleScanInterval time.Duration
 
+	// Assessor, when set, judges after each scan whether findings actually
+	// affect the image (false-positive elimination). Nil disables it.
+	Assessor Assessor
+
 	inflight sync.Map // digest -> struct{}
+}
+
+// Assessor sets scanner.Finding.Assessment on the findings of a fresh report.
+// It must not fail the scan: evidence it cannot gather makes the verdict
+// Unknown instead.
+type Assessor interface {
+	Assess(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report, auth authn.Authenticator)
 }
 
 // Reconcile implements reconcile.Reconciler.
@@ -147,6 +158,10 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 	countScan(stale, "success")
 
+	if r.Assessor != nil {
+		r.Assessor.Assess(ctx, &inv, report, auth)
+	}
+
 	newFindings, err := r.upsertReport(ctx, &inv, report)
 	if err != nil {
 		return r.markError(ctx, &inv, fmt.Errorf("persist report: %w", err))
@@ -180,7 +195,7 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		logger.Error(err, "clear alert-pending annotation")
 	}
 
-	logger.Info("scan complete", "image", inv.Spec.ImageRef, "findings", len(report.Findings), "new", len(newFindings), "state", ev.res.State)
+	logger.Info("scan complete", "image", inv.Spec.ImageRef, "findings", len(report.Findings), "new", len(newFindings), "notAffected", len(report.Findings)-len(scanner.Actionable(report.Findings)), "state", ev.res.State)
 	return ctrl.Result{RequeueAfter: ev.requeue(interval)}, nil
 }
 
@@ -273,7 +288,9 @@ func (r *ImageScanReconciler) credentialProviderFor(ctx context.Context, inv *he
 }
 
 // upsertReport writes the VulnerabilityReport for the inventory's digest and
-// returns the findings that were not present in the previously stored report.
+// returns the actionable findings that were not actionable in the previously
+// stored report. A finding that was retired as not affected and no longer is
+// counts as new.
 func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) ([]scanner.Finding, error) {
 	report := &heimdallv1alpha1.VulnerabilityReport{}
 	report.Name = reportNameForDigest(inv.Spec.ImageDigest)
@@ -292,16 +309,24 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 		report.Spec.Scanner = rep.Scanner
 		report.Spec.ScannerVersion = rep.ScannerVersion
 		report.Spec.VulnDBVersion = rep.VulnDBVersion
-		// Build a map of existing findings so we can preserve FirstSeen timestamps.
+		// Build a map of existing findings so we can preserve FirstSeen
+		// timestamps, and of those that were actionable (not retired) to find
+		// what is new to announce.
 		existing := make(map[string]*metav1.Time, len(report.Spec.Findings))
+		announced := make(map[string]*metav1.Time, len(report.Spec.Findings))
 		for i := range report.Spec.Findings {
 			f := &report.Spec.Findings[i]
-			existing[findingKey(f.VulnID, f.PackageName)] = f.FirstSeen
+			k := findingKey(f.VulnID, f.PackageName)
+			existing[k] = f.FirstSeen
+			if !apiFindingRetired(f) {
+				announced[k] = f.FirstSeen
+			}
 		}
-		newFindings = newFindingsSince(rep.Findings, existing)
+		actionable := scanner.Actionable(rep.Findings)
+		newFindings = newFindingsSince(actionable, announced)
 		if report.Annotations[alertPendingAnnotation] == "true" {
 			// An earlier alert was not delivered: announce everything again.
-			newFindings = newFindingsSince(rep.Findings, nil)
+			newFindings = newFindingsSince(actionable, nil)
 		}
 		if r.Alerter != nil && len(newFindings) > 0 {
 			if report.Annotations == nil {
@@ -326,15 +351,18 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 	}
 
 	// Update status subresource.
-	critical, high, medium, low, unknown := scanner.Summarize(rep.Findings)
+	critical, high, medium, low, unknown := scanner.Summarize(scanner.Actionable(rep.Findings))
+	notAffected, suggested := countVerdicts(rep.Findings)
 	report.Status = heimdallv1alpha1.VulnerabilityReportStatus{
 		GeneratedAt: &metav1.Time{Time: rep.GeneratedAt},
 		Summary: heimdallv1alpha1.SeveritySummary{
-			Critical: critical,
-			High:     high,
-			Medium:   medium,
-			Low:      low,
-			Unknown:  unknown,
+			Critical:             critical,
+			High:                 high,
+			Medium:               medium,
+			Low:                  low,
+			Unknown:              unknown,
+			NotAffected:          notAffected,
+			SuggestedNotAffected: suggested,
 		},
 	}
 	return newFindings, r.Status().Update(ctx, report)
@@ -456,6 +484,25 @@ func capFindings(in []scanner.Finding, limit int) ([]scanner.Finding, int) {
 // several packages.
 func findingKey(vulnID, pkg string) string { return vulnID + "|" + pkg }
 
+// countVerdicts returns how many findings are retired as not affected and how
+// many only have a suggested NotAffected verdict.
+func countVerdicts(findings []scanner.Finding) (retired, suggested int) {
+	for _, f := range findings {
+		switch {
+		case f.Retired():
+			retired++
+		case f.Suggested():
+			suggested++
+		}
+	}
+	return retired, suggested
+}
+
+// apiFindingRetired is scanner.Finding.Retired for a stored finding.
+func apiFindingRetired(f *heimdallv1alpha1.Finding) bool {
+	return f.Assessment != nil && f.Assessment.Applied && f.Assessment.Status == heimdallv1alpha1.AssessmentNotAffected
+}
+
 // newFindingsSince returns the findings whose key is not in existing.
 func newFindingsSince(findings []scanner.Finding, existing map[string]*metav1.Time) []scanner.Finding {
 	var out []scanner.Finding
@@ -472,9 +519,11 @@ func newFindingsSince(findings []scanner.Finding, existing map[string]*metav1.Ti
 }
 
 func (r *ImageScanReconciler) updateInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) error {
-	critical, high, medium, low, _ := scanner.Summarize(rep.Findings)
+	critical, high, medium, low, _ := scanner.Summarize(scanner.Actionable(rep.Findings))
+	notAffected, _ := countVerdicts(rep.Findings)
 	return r.updateStatus(ctx, inv.Name, func(fresh *heimdallv1alpha1.ImageInventory) {
 		r.applyScanStatus(fresh, inv.Spec.ImageRef, critical, high, medium, low)
+		fresh.Status.NotAffectedCount = notAffected
 	})
 }
 
@@ -564,7 +613,36 @@ func toAPIFindings(in []scanner.Finding, existing map[string]*metav1.Time) []hei
 			PrimaryURL:  f.PrimaryURL,
 			Target:      f.Target,
 			FirstSeen:   firstSeen,
+			Assessment:  toAPIAssessment(f.Assessment),
 		})
+	}
+	return out
+}
+
+// maxEvidence bounds the evidence lines stored per assessment (the CRD allows
+// 20); each line is truncated to 256 bytes.
+const maxEvidence = 20
+
+func toAPIAssessment(a *scanner.Assessment) *heimdallv1alpha1.Assessment {
+	if a == nil {
+		return nil
+	}
+	out := &heimdallv1alpha1.Assessment{
+		Status:        heimdallv1alpha1.AssessmentStatus(a.Status),
+		Applied:       a.Applied,
+		Justification: a.Justification,
+		Rule:          a.Rule,
+		RuleVersion:   a.RuleVersion,
+	}
+	if !a.AssessedAt.IsZero() {
+		out.AssessedAt = &metav1.Time{Time: a.AssessedAt}
+	}
+	for i, e := range a.Evidence {
+		if i == maxEvidence-1 && len(a.Evidence) > maxEvidence {
+			out.Evidence = append(out.Evidence, fmt.Sprintf("…and %d more", len(a.Evidence)-i))
+			break
+		}
+		out.Evidence = append(out.Evidence, truncate(e, 256))
 	}
 	return out
 }
