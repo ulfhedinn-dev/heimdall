@@ -56,6 +56,8 @@ Useful chart values (see [`values.yaml`](chart/heimdall/values.yaml) for all):
 | `metrics.serviceMonitor.enabled` | `false` | Create a Prometheus Operator `ServiceMonitor` |
 | `ecr.enabled` / `ecr.region` | `false` | ECR credential provider (see above) |
 | `gcr.enabled` | `true` | Google credential provider (see above) |
+| `falsePositives.mode` | `suggest` | `off`, `suggest` or `auto` (see [False positives](#false-positives)) |
+| `falsePositives.inspectSecrets` | `false` | Also search the Secrets a container reads |
 
 ### On EKS (untested)
 
@@ -172,6 +174,62 @@ metadata:
 
 Notes: an override must be between 1h and 3650d (or `never`); anything else is ignored. The longest gap among the last 8 runs sets the observed cadence, so one long outage raises the grace window to twice that gap (up to the cap). Heimdall now also watches Jobs, ReplicaSets (metadata only) and CronJobs cluster-wide to find the owning workload.
 
+## False positives
+
+Scanners report every image that ships a vulnerable library version, whether or not the application can reach the vulnerable code. Heimdall's aim is to **retire findings that provably don't apply**, so the ones left are worth acting on.
+
+A false-positive rule describes the configuration a CVE needs. After each scan, Heimdall looks for that configuration and records a verdict on the finding, with its evidence:
+
+- **NotAffected**: no trace of the vulnerable configuration anywhere Heimdall can see. OpenVEX justification included.
+- **Affected**: the configuration is referenced somewhere, so it can't be ruled out. This is the scanner's normal verdict.
+- **Unknown**: some of the evidence could not be inspected. For example:
+  - the container reads a Secret and Secret inspection is off;
+  - it mounts a PVC, hostPath, NFS, CSI or Vault-injected volume, or an emptyDir that another container (e.g. an init container) also mounts;
+  - it uses a config service (Spring Cloud Config, Kubernetes, Consul or Vault);
+  - an archive is too large or too deeply nested;
+  - an earlier image search failed (retried after 6 hours);
+  - no pod is running.
+
+Where it looks:
+
+- **Image filesystem**: every regular file. Archives and compressed files are recognised by their content, not their name, and searched inside, nested up to 5 levels: zip (jar, war, ear, zip …, including executable jars with a prepended launch script), tar, gzip, bzip2, xz and zstd. Some content is reported as a gap instead:
+  - xz and zstd streams that need more than 64 MiB of decoder memory;
+  - formats Heimdall can't search (7z, rar, lz4, lzip, `.Z`);
+  - zip data appended to files that don't look like archives. Deleted files (whiteouts) are skipped. Only the vulnerable library's own classes are excluded; resources at the same path, such as an application's `org/postgresql/driverconfig.properties`, are searched. The result is cached per digest, because the content never changes.
+- **Pods running the image**: container command, args, env, and the ConfigMaps it reads through `env`, `envFrom` or volume mounts. Pod labels and annotations are searched when they are exposed through the Downward API. With `falsePositives.inspectSecrets` it also searches the Secrets it reads. Evidence names the key, never the value.
+
+It does not see values assembled at runtime (string building, reflection), configuration fetched from services it doesn't detect, or server-side settings.
+
+**Modes** (`falsePositives.mode`, flag `--false-positive-mode`):
+
+| Mode | NotAffected verdict |
+| --- | --- |
+| `suggest` (default) | The finding is still alerted and counted. Slack marks it _likely not affected_. |
+| `auto` | The finding is **retired**. It stays in the `VulnerabilityReport` with its verdict, but it is not alerted, not counted per severity or in `heimdall_image_vulnerabilities`, and not subject to the SLA. |
+| `off` | Rules don't run. |
+
+In suggest mode, `falsePositives.autoRules` (rule IDs) and `falsePositives.autoNamespaces` apply verdicts for those rules, or for images whose pods all run in those namespaces. If a retired finding later becomes Affected or Unknown (new config, new pod), it is alerted as new.
+
+```console
+$ kubectl get vulnreport report-1f0c… -o jsonpath='{.spec.findings[?(@.vulnID=="CVE-2026-134842")].assessment}'
+{"status":"NotAffected","applied":true,"rule":"pgjdbc-CVE-2026-134842","ruleVersion":1,
+ "justification":"vulnerable_code_cannot_be_controlled_by_adversary",
+ "evidence":["no reference to preferQueryMode=simple (patterns preferquerymode, prefer_query_mode)",
+             "image: 412 files and 9861 archive entries searched; org/postgresql/, META-INF/maven/org.postgresql/ excluded",
+             "pods: command, args, env and 2 ConfigMap(s) of web/api-7d9/api; 1 Secret(s) searched", "not covered: …"]}
+```
+
+Rules shipped:
+
+| Rule | CVE | Rules out |
+| --- | --- | --- |
+| `pgjdbc-CVE-2026-134842` | CVE-2026-134842, `org.postgresql:postgresql` < 42.7.15 (SQL injection) | `preferQueryMode=simple`: no `preferQueryMode` / `PREFER_QUERY_MODE` in the application's files, classes or pod config |
+
+Cost:
+- An image is pulled a second time, once per digest and operator restart, and only when one of its findings is covered by a rule.
+- Searches run one at a time. Waiting for a slot counts toward the scan timeout, so a slow image can't hold up others for longer than that.
+- Archives over 16 MiB are spooled to `/tmp/heimdall-evidence`, which is cleared at startup. That's at most 512 MiB for the outer archive plus 256 MiB per nesting level.
+
 ## Metrics
 
 Besides the standard controller-runtime metrics:
@@ -185,6 +243,7 @@ Besides the standard controller-runtime metrics:
 | `heimdall_alerts_total` | counter | `result` = `sent` \| `error` |
 | `heimdall_image_vulnerabilities` | gauge | `inventory`, `image`, `severity` (findings retired as not affected are left out) |
 | `heimdall_image_findings_not_affected` | gauge | `inventory`, `image`, `applied` = `true` (retired) \| `false` (suggested only) |
+| `heimdall_evidence_image_inspections_total` | counter | `result` = `success` \| `error` (image searches for false-positive rules) |
 
 ## Architecture
 
@@ -233,6 +292,10 @@ Besides the standard controller-runtime metrics:
 | `--ecr-enabled` | `HEIMDALL_ECR_ENABLED` | `false` | ECR credential provider |
 | `--ecr-region` | `AWS_REGION` | *(from image hostname)* | Override the ECR region |
 | `--gcr-enabled` | | `true` | Google credential provider |
+| `--false-positive-mode` | `HEIMDALL_FALSE_POSITIVE_MODE` | `suggest` | `off` \| `suggest` \| `auto` |
+| `--false-positive-auto-rules` | | | Rule IDs applied even in suggest mode |
+| `--false-positive-auto-namespaces` | | | Namespaces where verdicts are applied in suggest mode |
+| `--false-positive-read-secrets` | | `false` | Search Secrets a container reads |
 
 ## Known limitations (v0.1)
 
@@ -296,6 +359,7 @@ heimdall/
 │   ├── controller/          # Pod + ImageScan reconcilers, metrics
 │   ├── registry/            # Credential providers (pull secrets / ECR / GCR)
 │   ├── scanner/             # Scanner interface + Trivy implementation
+│   ├── evidence/            # False-positive rules: image + pod config search
 │   └── alert/               # Slack webhook alerter
 ├── chart/heimdall/          # Helm chart (CRDs generated from api/)
 ├── hack/                    # e2e test, CRD generation, smoke scan, Zot copy
