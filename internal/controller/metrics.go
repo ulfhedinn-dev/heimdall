@@ -39,10 +39,15 @@ var (
 		Name: "heimdall_image_vulnerabilities",
 		Help: "Vulnerabilities found in the latest scan of each image, by severity.",
 	}, []string{"inventory", "image", "severity"})
+
+	imageNotAffected = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "heimdall_image_findings_not_affected",
+		Help: "Findings in the latest scan of each image with a NotAffected verdict, by whether it was applied (retired) or only suggested.",
+	}, []string{"inventory", "image", "applied"})
 )
 
 func init() {
-	metrics.Registry.MustRegister(scansTotal, staleScansTotal, scanDuration, alertsTotal, imageVulnerabilities)
+	metrics.Registry.MustRegister(scansTotal, staleScansTotal, scanDuration, alertsTotal, imageVulnerabilities, imageNotAffected)
 	// Export every result at 0 from startup. A series that first appears at 1
 	// has no increase() in Prometheus, so alerts on the first scan error or
 	// failed Slack post would otherwise stay silent.
@@ -55,9 +60,13 @@ func init() {
 	}
 }
 
-// recordFindings publishes per-severity counts for the inventory's latest scan.
+// recordFindings publishes per-severity counts of the actionable findings in
+// the inventory's latest scan, and the number with a NotAffected verdict.
 func recordFindings(inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) {
-	critical, high, medium, low, unknown := scanner.Summarize(rep.Findings)
+	retired, suggested := countVerdicts(rep.Findings)
+	imageNotAffected.WithLabelValues(inv.Name, inv.Spec.ImageRef, "true").Set(float64(retired))
+	imageNotAffected.WithLabelValues(inv.Name, inv.Spec.ImageRef, "false").Set(float64(suggested))
+	critical, high, medium, low, unknown := scanner.Summarize(scanner.Actionable(rep.Findings))
 	for sev, n := range map[scanner.Severity]int{
 		scanner.SeverityCritical: critical,
 		scanner.SeverityHigh:     high,
@@ -72,6 +81,7 @@ func recordFindings(inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) {
 // forgetFindings removes an inventory's series, e.g. once no pod uses it.
 func forgetFindings(inv *heimdallv1alpha1.ImageInventory) {
 	imageVulnerabilities.DeletePartialMatch(prometheus.Labels{"inventory": inv.Name})
+	imageNotAffected.DeletePartialMatch(prometheus.Labels{"inventory": inv.Name})
 }
 
 // countScan counts a scan. Scans of stale images are kept out of
@@ -99,6 +109,7 @@ func recordStatusFindings(inv *heimdallv1alpha1.ImageInventory) {
 	} {
 		imageVulnerabilities.WithLabelValues(inv.Name, inv.Spec.ImageRef, string(sev)).Set(float64(n))
 	}
+	imageNotAffected.WithLabelValues(inv.Name, inv.Spec.ImageRef, "true").Set(float64(inv.Status.NotAffectedCount))
 }
 
 // inventoryStateCollector exports heimdall_images, the number of inventory
