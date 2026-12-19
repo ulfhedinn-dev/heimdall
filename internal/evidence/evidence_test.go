@@ -820,3 +820,93 @@ func crc32le(b []byte) []byte {
 	binary.LittleEndian.PutUint32(out, crc32.ChecksumIEEE(b))
 	return out
 }
+
+// xzNothing is: printf 'nothing to see here\n' | xz -c --check=crc32
+var xzNothing = []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36, 0x04, 0xc0, 0x18, 0x14, 0x21, 0x01, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0xfa, 0xdb, 0x09, 0xf5, 0x01, 0x00, 0x13, 0x6e, 0x6f, 0x74, 0x68, 0x69, 0x6e, 0x67, 0x20, 0x74, 0x6f, 0x20, 0x73, 0x65,
+	0x65, 0x20, 0x68, 0x65, 0x72, 0x65, 0x0a, 0x00, 0x69, 0xda, 0xbc, 0x79, 0x00, 0x01, 0x30, 0x14, 0xa5, 0x57, 0x1a, 0xe5, 0x90, 0x42, 0x99, 0x0d,
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x59, 0x5a}
+
+// xzHit is: printf 'preferQueryMode=simple\n' | xz -c --check=crc32
+var xzHit = []byte{0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x01, 0x69, 0x22, 0xde, 0x36, 0x04, 0xc0, 0x1b, 0x17, 0x21, 0x01, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0xef, 0x92, 0xa2, 0x34, 0x01, 0x00, 0x16, 0x70, 0x72, 0x65, 0x66, 0x65, 0x72, 0x51, 0x75, 0x65, 0x72, 0x79, 0x4d, 0x6f,
+	0x64, 0x65, 0x3d, 0x73, 0x69, 0x6d, 0x70, 0x6c, 0x65, 0x0a, 0x00, 0x00, 0x94, 0x7d, 0xef, 0xbe, 0x00, 0x01, 0x33, 0x17, 0xdc, 0x55, 0x3e, 0x57,
+	0x90, 0x42, 0x99, 0x0d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x59, 0x5a}
+
+func TestImageInspectionConcatenatedStreamsThroughTar(t *testing.T) {
+	// The hit is in the second stream; read through the image's tar layer,
+	// which returns the last data together with io.EOF.
+	img := imageOf(t, layerOf(t, map[string][]byte{
+		"opt/two.xz": append(append([]byte{}, xzNothing...), xzHit...),
+		"opt/two.gz": append(gzipOf(t, []byte("nothing")), gzipOf(t, []byte("preferQueryMode=simple"))...),
+	}))
+	res, err := (&RegistryImageSource{}).inspectImage(context.Background(), img, &rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, h := range res.Hits {
+		got[h.Where] = true
+	}
+	if !got["/opt/two.xz!/"] || !got["/opt/two.gz!/"] || len(res.Gaps) != 0 {
+		t.Fatalf("hits = %+v gaps = %v", res.Hits, res.Gaps)
+	}
+}
+
+func TestImageInspectionAppendedZipVariants(t *testing.T) {
+	inner := zipOf(t, map[string][]byte{"cfg": []byte("preferQueryMode=simple")})
+	// zip64-style end record: entry count and directory size set to the
+	// zip64 markers.
+	zip64ish := append([]byte{}, inner...)
+	eocd := bytes.LastIndex(zip64ish, []byte("PK\x05\x06"))
+	binary.LittleEndian.PutUint16(zip64ish[eocd+8:], 0xffff)
+	binary.LittleEndian.PutUint16(zip64ish[eocd+10:], 0xffff)
+	binary.LittleEndian.PutUint32(zip64ish[eocd+12:], 0xffffffff)
+	elf := []byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0}
+	img := imageOf(t, layerOf(t, map[string][]byte{
+		"a/trailing": append(append(append([]byte{}, elf...), inner...), '\n'),
+		"b/zip64":    append(append([]byte{}, elf...), zip64ish...),
+		// A zip library: signatures followed by code, not a valid record.
+		"c/libzip.so": append(append([]byte{}, elf...), []byte("PK\x05\x06\x01\x00\x02\x00\x03\x00\x04\x00 code continues here, PK\x01\x02")...),
+	}))
+	res, err := (&RegistryImageSource{}).inspectImage(context.Background(), img, &rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(res.Gaps, "\n")
+	if len(res.Gaps) != 2 || !strings.Contains(joined, "/a/trailing: zip archive appended") || !strings.Contains(joined, "/b/zip64: zip archive appended") {
+		t.Fatalf("gaps = %q", res.Gaps)
+	}
+}
+
+func TestImageInspectionLaunchScriptContainingZipSignature(t *testing.T) {
+	// Script text after a literal PK\x03\x04 is still searched.
+	script := []byte("#!/bin/sh\n# marker PK\x03\x04 in a comment\nJAVA_OPTS=-DpreferQueryMode=simple\n")
+	jar := zipOf(t, map[string][]byte{"a.txt": []byte("nothing")})
+	img := imageOf(t, layerOf(t, map[string][]byte{"app/app.jar": append(append([]byte{}, script...), jar...)}))
+	res, err := (&RegistryImageSource{}).inspectImage(context.Background(), img, &rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Where != "/app/app.jar (launch script)" || len(res.Gaps) != 0 {
+		t.Fatalf("hits = %+v gaps = %v", res.Hits, res.Gaps)
+	}
+}
+
+func TestDecompressXzKeepsLaterStreamsWhenEOFArrivesWithData(t *testing.T) {
+	// archive/tar (behind bufio for large reads) returns the last data
+	// together with io.EOF; iotest.DataErrReader does the same.
+	two := append(append([]byte{}, xzNothing...), xzHit...)
+	dr, closer, err := decompress(kindXz, iotest.DataErrReader(bytes.NewReader(two)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer()
+	out, err := io.ReadAll(dr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out, []byte("preferQueryMode=simple")) {
+		t.Fatalf("second stream lost: %q", out)
+	}
+}
