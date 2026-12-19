@@ -7,9 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	goruntime "runtime"
 	"strings"
 	"time"
 
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"go.uber.org/zap/zapcore"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -25,6 +27,7 @@ import (
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
 	"github.com/ulfhedinn-dev/heimdall/internal/alert"
 	"github.com/ulfhedinn-dev/heimdall/internal/controller"
+	"github.com/ulfhedinn-dev/heimdall/internal/evidence"
 	"github.com/ulfhedinn-dev/heimdall/internal/registry"
 	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
 	"github.com/ulfhedinn-dev/heimdall/internal/staleness"
@@ -63,6 +66,11 @@ type config struct {
 	gcrEnabled bool
 
 	fallbackPullSecrets string
+
+	falsePositiveMode           string
+	falsePositiveAutoRules      string
+	falsePositiveAutoNamespaces string
+	falsePositiveReadSecrets    bool
 
 	staleAfter        time.Duration
 	maxStaleAfter     time.Duration
@@ -104,6 +112,10 @@ func parseFlags() config {
 	flag.StringVar(&cfg.fallbackPullSecrets, "fallback-pull-secrets", envOrDefault("HEIMDALL_FALLBACK_PULL_SECRETS", ""), "Comma-separated namespace/name list of dockerconfigjson Secrets used when a pod's own pull secrets give no credentials (for example once no pod runs the image any more).")
 
 	opts := zap.Options{Development: false, TimeEncoder: zapcore.ISO8601TimeEncoder}
+	flag.StringVar(&cfg.falsePositiveMode, "false-positive-mode", envOrDefault("HEIMDALL_FALSE_POSITIVE_MODE", "suggest"), "What a not-affected verdict from a false-positive rule does: off (rules don't run), suggest (mark the finding in alerts, keep alerting and counting it) or auto (retire it: no alert, not counted).")
+	flag.StringVar(&cfg.falsePositiveAutoRules, "false-positive-auto-rules", "", "Comma-separated rule IDs whose not-affected verdicts are applied even in suggest mode.")
+	flag.StringVar(&cfg.falsePositiveAutoNamespaces, "false-positive-auto-namespaces", "", "Comma-separated namespaces: not-affected verdicts are applied in suggest mode when every pod running the image is in one of them.")
+	flag.BoolVar(&cfg.falsePositiveReadSecrets, "false-positive-read-secrets", false, "Let false-positive rules search the Secrets a container reads (only match/no match is recorded). When off, a container reading a Secret gets an Unknown verdict.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
@@ -177,6 +189,29 @@ func main() {
 	minSev := heimdallv1alpha1.Severity(cfg.minSeverity)
 	alerter := alert.NewSlackAlerter(cfg.slackWebhook, minSev)
 
+	// False-positive rules.
+	fpMode, err := evidence.ParseMode(cfg.falsePositiveMode)
+	if err != nil {
+		setupLog.Error(err, "--false-positive-mode")
+		os.Exit(1)
+	}
+	var assessor controller.Assessor
+	if fpMode != evidence.ModeOff {
+		images := &evidence.RegistryImageSource{Platform: v1.Platform{OS: "linux", Architecture: goruntime.GOARCH}}
+		if err := images.ResetTempDir(); err != nil {
+			setupLog.Error(err, "reset false-positive temp dir; large archives will be reported as not searched")
+		}
+		assessor = &evidence.Engine{
+			Rules:          evidence.DefaultRules(),
+			Mode:           fpMode,
+			Images:         images,
+			Pods:           &evidence.PodInspector{Pods: mgr.GetClient(), Objects: mgr.GetAPIReader(), ReadSecrets: cfg.falsePositiveReadSecrets},
+			AutoRules:      csvSet(cfg.falsePositiveAutoRules),
+			AutoNamespaces: csvSet(cfg.falsePositiveAutoNamespaces),
+			ImageTimeout:   cfg.scanTimeout,
+		}
+	}
+
 	// Pod controller: builds the inventory.
 	if err := (&controller.PodReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up PodReconciler")
@@ -202,6 +237,7 @@ func main() {
 			SLAHigh:         cfg.slaHigh,
 		},
 		StaleScanInterval: cfg.staleScanInterval,
+		Assessor:          assessor,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up ImageScanReconciler")
 		os.Exit(1)
@@ -220,11 +256,24 @@ func main() {
 		"ecrEnabled", cfg.ecrEnabled,
 		"alertsEnabled", cfg.slackWebhook != "",
 		"minSeverity", cfg.minSeverity,
+		"falsePositiveMode", fpMode,
+		"falsePositiveReadSecrets", cfg.falsePositiveReadSecrets,
 	)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "manager exited with error")
 		os.Exit(1)
 	}
+}
+
+// csvSet parses a comma-separated list into a set.
+func csvSet(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out[v] = true
+		}
+	}
+	return out
 }
 
 func envOrDefault(key, def string) string {
