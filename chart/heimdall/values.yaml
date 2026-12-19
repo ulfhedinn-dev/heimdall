@@ -142,5 +142,24 @@ trivy:
     size: 6Gi
     storageClass: ""
 
+# False-positive rules check whether a finding's vulnerable configuration is
+# actually used, by searching the image's files and the pods' command, args,
+# env and ConfigMaps (e.g. CVE-2026-134842 in pgjdbc needs
+# preferQueryMode=simple). Verdicts are stored on the finding with evidence.
+falsePositives:
+  # off: rules don't run. suggest: a not-affected verdict is shown in the
+  # Slack alert, but the finding is still alerted and counted. auto: the
+  # finding is retired (kept in the report, no alert, not counted).
+  mode: suggest
+  # Rule IDs whose not-affected verdicts are applied even in suggest mode.
+  autoRules: []
+  # Namespaces where not-affected verdicts are applied in suggest mode (every
+  # pod running the image must be in one of them).
+  autoNamespaces: []
+  # Also search the Secrets a container reads (env, envFrom, volumes). Only
+  # match / no match is recorded, never a value. When false, a container
+  # that reads a Secret gets an Unknown verdict.
+  inspectSecrets: false
+
 # Install the CRDs as part of the chart. Set to false to manage them out of band.
 installCRDs: true

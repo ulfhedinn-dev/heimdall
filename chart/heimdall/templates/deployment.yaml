@@ -73,6 +73,16 @@ spec:
             {{- if .Values.fallbackPullSecrets }}
             - --fallback-pull-secrets={{ join "," .Values.fallbackPullSecrets }}
             {{- end }}
+            - --false-positive-mode={{ .Values.falsePositives.mode }}
+            {{- with .Values.falsePositives.autoRules }}
+            - --false-positive-auto-rules={{ join "," . }}
+            {{- end }}
+            {{- with .Values.falsePositives.autoNamespaces }}
+            - --false-positive-auto-namespaces={{ join "," . }}
+            {{- end }}
+            {{- if .Values.falsePositives.inspectSecrets }}
+            - --false-positive-read-secrets=true
+            {{- end }}
             {{- if .Values.leaderElection.enabled }}
             - --leader-elect=true
             {{- end }}
