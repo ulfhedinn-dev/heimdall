@@ -184,7 +184,11 @@ func (r *ImageScanReconciler) findingsFor(ctx context.Context, inv *heimdallv1al
 		return nil
 	}
 	out := make([]staleness.Finding, 0, len(report.Spec.Findings))
-	for _, f := range report.Spec.Findings {
+	for i := range report.Spec.Findings {
+		f := &report.Spec.Findings[i]
+		if apiFindingRetired(f) {
+			continue // not affected: no exposure, no SLA
+		}
 		sf := staleness.Finding{Severity: string(f.Severity), Fixable: f.FixedIn != ""}
 		if f.FirstSeen != nil {
 			sf.FirstSeen = f.FirstSeen.Time

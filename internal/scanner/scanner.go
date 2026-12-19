@@ -32,6 +32,56 @@ type Finding struct {
 	Title       string
 	PrimaryURL  string
 	Target      string
+
+	// Assessment, when set, is the false-positive verdict for this finding.
+	Assessment *Assessment
+}
+
+// AssessmentStatus is the outcome of a false-positive rule.
+type AssessmentStatus string
+
+// Assessment statuses. Affected means the vulnerable condition could not be
+// ruled out; Unknown means part of the evidence could not be inspected.
+const (
+	AssessmentAffected    AssessmentStatus = "Affected"
+	AssessmentNotAffected AssessmentStatus = "NotAffected"
+	AssessmentUnknown     AssessmentStatus = "Unknown"
+)
+
+// Assessment is a verdict on whether a finding actually affects the image.
+type Assessment struct {
+	Status AssessmentStatus
+	// Applied retires a NotAffected finding (no alert, not counted). When
+	// false a NotAffected verdict is only a suggestion.
+	Applied       bool
+	Justification string
+	Rule          string
+	RuleVersion   int
+	Evidence      []string
+	AssessedAt    time.Time
+}
+
+// Retired reports whether the finding is retired by an applied NotAffected
+// verdict.
+func (f Finding) Retired() bool {
+	return f.Assessment != nil && f.Assessment.Applied && f.Assessment.Status == AssessmentNotAffected
+}
+
+// Suggested reports whether the finding has a NotAffected verdict that is only
+// a suggestion.
+func (f Finding) Suggested() bool {
+	return f.Assessment != nil && !f.Assessment.Applied && f.Assessment.Status == AssessmentNotAffected
+}
+
+// Actionable returns the findings that are not retired.
+func Actionable(findings []Finding) []Finding {
+	out := make([]Finding, 0, len(findings))
+	for _, f := range findings {
+		if !f.Retired() {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // Report is the normalized output of a scan.

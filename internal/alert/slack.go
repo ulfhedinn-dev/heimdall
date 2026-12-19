@@ -178,7 +178,11 @@ func buildPayload(r *scanner.Report, findings []scanner.Finding, channel, userna
 		if fix == "" {
 			fix = "no fix"
 		}
-		lines = append(lines, fmt.Sprintf("• `%s` *%s* %s@%s → %s", f.VulnID, f.Severity, f.PackageName, f.Version, fix))
+		line := fmt.Sprintf("• `%s` *%s* %s@%s → %s", f.VulnID, f.Severity, f.PackageName, f.Version, fix)
+		if f.Suggested() {
+			line += fmt.Sprintf(" — _likely not affected_ (%s)", f.Assessment.Rule)
+		}
+		lines = append(lines, line)
 	}
 	if len(findings) > maxPreview {
 		lines = append(lines, fmt.Sprintf("…and %d more", len(findings)-maxPreview))
