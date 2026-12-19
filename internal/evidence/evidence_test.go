@@ -4,11 +4,14 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -22,6 +25,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/klauspost/compress/zstd"
+	"github.com/ulikunitz/xz"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -143,7 +148,10 @@ func TestImageInspectionCleanSpringBootApp(t *testing.T) {
 	if len(res.Hits) != 0 || len(res.UnknownHits) != 0 || len(res.Gaps) != 0 {
 		t.Fatalf("res = %+v", res)
 	}
-	if res.Files != 1 || res.Entries != 3 {
+	// Files: os-release and app.jar. Entries: App.class, application.properties,
+	// the three nested jars and Util.class; the driver's classes and Maven
+	// metadata are skipped.
+	if res.Files != 2 || res.Entries != 6 {
 		t.Fatalf("searched files=%d entries=%d", res.Files, res.Entries)
 	}
 }
@@ -173,7 +181,7 @@ func TestImageInspectionFindsReferences(t *testing.T) {
 
 func TestImageInspectionHonoursWhiteoutsAndReportsGaps(t *testing.T) {
 	img := imageOf(t,
-		layerOf(t, map[string][]byte{"app/old.properties": []byte("preferQueryMode=simple"), "app/broken.jar": []byte("not a zip")}),
+		layerOf(t, map[string][]byte{"app/old.properties": []byte("preferQueryMode=simple"), "app/broken.jar": []byte("PK\x03\x04 not really a zip")}),
 		layerOf(t, map[string][]byte{"app/.wh.old.properties": nil}),
 	)
 	res, err := (&RegistryImageSource{}).inspectImage(context.Background(), img, &rule)
@@ -360,7 +368,7 @@ func TestPodInspectionGaps(t *testing.T) {
 	res := (&PodInspector{Pods: c, Objects: c}).Inspect(context.Background(), podRefs, &rule)
 	want := []string{
 		"pod web/api-1 container api: Vault agent injects files at runtime",
-		"pod web/api-1 container api: CSI volume vault (driver secrets-store.csi.k8s.io) not inspected",
+		"pod web/api-1 container api: CSI (driver secrets-store.csi.k8s.io) volume vault not inspected",
 		"ConfigMap web/missing-cm not found",
 	}
 	if strings.Join(res.Gaps, "\n") != strings.Join(want, "\n") {
@@ -475,13 +483,20 @@ func TestEngineCachesImageResultsAndHonoursOff(t *testing.T) {
 	if images.calls != 1 {
 		t.Fatalf("image searched %d times", images.calls)
 	}
-	// Errors are not cached.
+	// A failed search is retried only after the backoff.
 	failing := &fakeImages{err: errors.New("timeout")}
-	e = &Engine{Rules: DefaultRules(), Mode: ModeSuggest, Images: failing, Pods: &PodInspector{Pods: c, Objects: c}}
+	now := time.Now()
+	e = &Engine{Rules: DefaultRules(), Mode: ModeSuggest, Images: failing, Pods: &PodInspector{Pods: c, Objects: c}, Clock: func() time.Time { return now }}
 	e.Assess(ctx, testInv(), reportWith(pgFinding()), nil)
+	rep := reportWith(pgFinding())
+	e.Assess(ctx, testInv(), rep, nil)
+	if failing.calls != 1 || rep.Findings[0].Assessment.Status != scanner.AssessmentUnknown || !strings.Contains(strings.Join(rep.Findings[0].Assessment.Evidence, " "), "search failed at") {
+		t.Fatalf("calls=%d assessment=%+v", failing.calls, rep.Findings[0].Assessment)
+	}
+	now = now.Add(failureBackoff + time.Minute)
 	e.Assess(ctx, testInv(), reportWith(pgFinding()), nil)
 	if failing.calls != 2 {
-		t.Fatalf("failed search cached: %d calls", failing.calls)
+		t.Fatalf("not retried after backoff: %d calls", failing.calls)
 	}
 	// Nothing covered: no image search at all.
 	e.Assess(ctx, testInv(), reportWith(scanner.Finding{VulnID: "CVE-1"}), nil)
@@ -489,7 +504,7 @@ func TestEngineCachesImageResultsAndHonoursOff(t *testing.T) {
 		t.Fatal("searched an image without covered findings")
 	}
 	off := &Engine{Rules: DefaultRules(), Mode: ModeOff, Images: images}
-	rep := reportWith(pgFinding())
+	rep = reportWith(pgFinding())
 	off.Assess(ctx, testInv(), rep, nil)
 	if rep.Findings[0].Assessment != nil {
 		t.Fatal("off mode assessed")
@@ -525,5 +540,179 @@ func TestImageInspectionStopsAtSearchBudget(t *testing.T) {
 	}
 	if len(res.Hits) != 0 || len(res.Gaps) != 2 || !strings.Contains(res.Gaps[0], "bomb.txt: not fully searched") || !strings.Contains(res.Gaps[1], "late.properties: not searched") {
 		t.Fatalf("gaps = %v", res.Gaps)
+	}
+}
+
+func gzipOf(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	_, _ = gz.Write(b)
+	_ = gz.Close()
+	return buf.Bytes()
+}
+
+func tarOf(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for p, c := range files {
+		_ = tw.WriteHeader(&tar.Header{Name: p, Mode: 0o644, Size: int64(len(c)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write(c)
+	}
+	_ = tw.Close()
+	return buf.Bytes()
+}
+
+func TestImageInspectionDetectsContainersByContent(t *testing.T) {
+	jar := zipOf(t, map[string][]byte{"com/acme/Db.class": []byte("PREFER_QUERY_MODE")})
+	var xzBuf bytes.Buffer
+	xw, _ := xz.NewWriter(&xzBuf)
+	_, _ = xw.Write([]byte("preferQueryMode=simple"))
+	_ = xw.Close()
+	zw, _ := zstd.NewWriter(nil)
+	zstdBytes := zw.EncodeAll([]byte("preferQueryMode=simple"), nil)
+	img := imageOf(t, layerOf(t, map[string][]byte{
+		// A jar inside a tar inside gzip, named without any archive extension.
+		"opt/bundle.tgz":   gzipOf(t, tarOf(t, map[string][]byte{"lib/db.jar": jar})),
+		"opt/plugins.data": zipOf(t, map[string][]byte{"plugin.properties": []byte("preferQueryMode=simple")}),
+		"opt/conf.xz":      xzBuf.Bytes(),
+		"opt/conf.zst":     zstdBytes,
+		"opt/notes.gz":     gzipOf(t, []byte("nothing to see")),
+	}))
+	res, err := (&RegistryImageSource{}).inspectImage(context.Background(), img, &rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, h := range res.Hits {
+		got[h.Where] = true
+	}
+	for _, want := range []string{
+		"/opt/bundle.tgz!/!/lib/db.jar!/com/acme/Db.class",
+		"/opt/plugins.data!/plugin.properties",
+		"/opt/conf.xz!/",
+		"/opt/conf.zst!/",
+	} {
+		if !got[want] {
+			t.Errorf("missing hit %q; hits = %+v gaps = %v", want, res.Hits, res.Gaps)
+		}
+	}
+	if len(res.Hits) != 4 || len(res.Gaps) != 0 {
+		t.Fatalf("hits = %+v gaps = %v", res.Hits, res.Gaps)
+	}
+}
+
+func TestImageInspectionSearchesDriverConfigResource(t *testing.T) {
+	// pgjdbc reads org/postgresql/driverconfig.properties from the classpath:
+	// only the driver's classes are excluded, not resources at that path.
+	app := zipOf(t, map[string][]byte{
+		"BOOT-INF/classes/org/postgresql/driverconfig.properties": []byte("preferQueryMode=simple"),
+		"BOOT-INF/lib/postgresql-42.7.3.jar":                      pgjdbcJar(t),
+	})
+	img := imageOf(t, layerOf(t, map[string][]byte{"app/app.jar": app}))
+	res, err := (&RegistryImageSource{}).inspectImage(context.Background(), img, &rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Where != "/app/app.jar!/BOOT-INF/classes/org/postgresql/driverconfig.properties" {
+		t.Fatalf("hits = %+v", res.Hits)
+	}
+}
+
+func TestImageInspectionDepthLimitAndTempDir(t *testing.T) {
+	inner := []byte("preferQueryMode")
+	for i := 0; i < maxDepth+1; i++ {
+		inner = gzipOf(t, inner)
+	}
+	img := imageOf(t, layerOf(t, map[string][]byte{"deep.gz": inner}))
+	dir := filepath.Join(t.TempDir(), "spool")
+	src := &RegistryImageSource{TempDir: dir}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "spool-leftover"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.ResetTempDir(); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Fatalf("leftovers: %v", left)
+	}
+	res, err := src.inspectImage(context.Background(), img, &rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 0 || len(res.Gaps) != 1 || !strings.Contains(res.Gaps[0], "nested deeper than") {
+		t.Fatalf("hits = %+v gaps = %v", res.Hits, res.Gaps)
+	}
+}
+
+func TestZipCentralDirSize(t *testing.T) {
+	z := zipOf(t, map[string][]byte{"a.txt": []byte("a"), "b.txt": []byte("b")})
+	cd, ok := zipCentralDirSize(bytes.NewReader(z), int64(len(z)))
+	if !ok || cd == 0 || cd > uint64(len(z)) {
+		t.Fatalf("cd = %d ok = %v", cd, ok)
+	}
+	if _, ok := zipCentralDirSize(bytes.NewReader([]byte("PK\x03\x04junk")), 10); ok {
+		t.Fatal("junk: want !ok")
+	}
+}
+
+func TestPodInspectionVolumesAndDownwardAPI(t *testing.T) {
+	pod := appPod(func(p *corev1.Pod) {
+		p.Annotations = map[string]string{"acme.io/jdbc": "jdbc:postgresql://db/app?preferQueryMode=simple"}
+		p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "JDBC_URL", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.annotations['acme.io/jdbc']"}}})
+		p.Spec.Volumes = append(p.Spec.Volumes,
+			corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}},
+			corev1.Volume{Name: "shared", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			corev1.Volume{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		)
+		p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
+			corev1.VolumeMount{Name: "data"}, corev1.VolumeMount{Name: "shared"}, corev1.VolumeMount{Name: "scratch"})
+		p.Spec.InitContainers = []corev1.Container{{Name: "fetch-config", VolumeMounts: []corev1.VolumeMount{{Name: "shared"}}}}
+	})
+	c := newFakeClient(t, append(cleanConfigMaps(), pod)...)
+	res := (&PodInspector{Pods: c, Objects: c}).Inspect(context.Background(), podRefs, &rule)
+	if len(res.Hits) != 1 || res.Hits[0].Where != "pod web/api-1 annotation acme.io/jdbc" {
+		t.Fatalf("hits = %+v", res.Hits)
+	}
+	want := []string{
+		"pod web/api-1 container api: persistentVolumeClaim volume data not inspected",
+		"pod web/api-1 container api: emptyDir shared is shared with container fetch-config, which may write config at runtime",
+	}
+	if strings.Join(res.Gaps, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("gaps = %q", res.Gaps)
+	}
+}
+
+// blockingImages blocks until its context is done.
+type blockingImages struct{ started chan struct{} }
+
+func (b *blockingImages) Inspect(ctx context.Context, _, _ string, _ authn.Authenticator, _ *Rule) (ImageResult, error) {
+	close(b.started)
+	<-ctx.Done()
+	return ImageResult{}, ctx.Err()
+}
+
+func TestEngineWaitForSearchSlotIsBounded(t *testing.T) {
+	ctx := context.Background()
+	c := newFakeClient(t, append(cleanConfigMaps(), appPod(nil))...)
+	blocker := &blockingImages{started: make(chan struct{})}
+	e := &Engine{Rules: DefaultRules(), Mode: ModeSuggest, Images: blocker, Pods: &PodInspector{Pods: c, Objects: c}, ImageTimeout: 200 * time.Millisecond}
+	go e.Assess(ctx, testInv(), reportWith(pgFinding()), nil)
+	<-blocker.started
+	other := testInv()
+	other.Spec.ImageDigest = "sha256:" + strings.Repeat("b", 64)
+	rep := reportWith(pgFinding())
+	start := time.Now()
+	e.Assess(ctx, other, rep, nil)
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("waited past the timeout")
+	}
+	a := rep.Findings[0].Assessment
+	if a.Status != scanner.AssessmentUnknown || !strings.Contains(strings.Join(a.Evidence, " "), "another image search is still running") {
+		t.Fatalf("assessment = %+v", a)
 	}
 }
