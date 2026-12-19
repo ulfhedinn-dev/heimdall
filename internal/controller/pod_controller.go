@@ -58,6 +58,7 @@ type ContainerSpec struct {
 
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get
+// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get
 // +kubebuilder:rbac:groups=batch,resources=jobs;cronjobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=heimdall.ulfhedinn.dev,resources=imageinventories,verbs=get;list;watch;create;update;patch;delete
@@ -177,7 +178,7 @@ func extractDigest(imageID string) string {
 	}
 	digest := imageID[idx:]
 	// Trim anything after whitespace just in case.
-	if sp := strings.IndexAny(digest, " \t\n"); sp > 0 {
+	if sp := strings.IndexAny(digest, " \\t\\n"); sp > 0 {
 		digest = digest[:sp]
 	}
 	return digest
