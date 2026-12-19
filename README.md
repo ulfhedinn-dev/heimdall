@@ -182,14 +182,20 @@ A false-positive rule describes the configuration a CVE needs. After each scan, 
 
 - **NotAffected**: no trace of the vulnerable configuration anywhere Heimdall can see. OpenVEX justification included.
 - **Affected**: the configuration is referenced somewhere, so it can't be ruled out. This is the scanner's normal verdict.
-- **Unknown**: some of the evidence could not be inspected. For example, the container reads a Secret and Secret inspection is off, a CSI or Vault-injected volume is mounted, a Spring Cloud Config server is used, an archive is too large, or no pod is running.
+- **Unknown**: some of the evidence could not be inspected. For example:
+  - the container reads a Secret and Secret inspection is off;
+  - it mounts a PVC, hostPath, NFS, CSI or Vault-injected volume, or an emptyDir that another container (e.g. an init container) also mounts;
+  - it uses a config service (Spring Cloud Config, Kubernetes, Consul or Vault);
+  - an archive is too large or too deeply nested;
+  - an earlier image search failed (retried after 6 hours);
+  - no pod is running.
 
 Where it looks:
 
-- **Image filesystem**: every regular file, plus every entry of `.jar`/`.war`/`.ear` archives, including nested ones (Spring Boot fat jars). Deleted files (whiteouts) are skipped. The vulnerable library itself is excluded. The result is cached per digest, because the content never changes.
-- **Pods running the image**: container command, args, env, and the ConfigMaps it reads through `env`, `envFrom` or volume mounts. With `falsePositives.inspectSecrets` it also searches the Secrets it reads. Evidence names the key, never the value.
+- **Image filesystem**: every regular file. Archives and compressed files are recognised by their content, not their name, and searched inside, nested up to 5 levels: zip (jar, war, ear, zip …), tar, gzip, bzip2, xz and zstd. Deleted files (whiteouts) are skipped. Only the vulnerable library's own classes are excluded; resources at the same path, such as an application's `org/postgresql/driverconfig.properties`, are searched. The result is cached per digest, because the content never changes.
+- **Pods running the image**: container command, args, env, and the ConfigMaps it reads through `env`, `envFrom` or volume mounts. Pod labels and annotations are searched when they are exposed through the Downward API. With `falsePositives.inspectSecrets` it also searches the Secrets it reads. Evidence names the key, never the value.
 
-It does not see configuration built at runtime from other sources, or server-side settings.
+It does not see values assembled at runtime (string building, reflection), configuration fetched from services it doesn't detect, or server-side settings.
 
 **Modes** (`falsePositives.mode`, flag `--false-positive-mode`):
 
@@ -216,7 +222,10 @@ Rules shipped:
 | --- | --- | --- |
 | `pgjdbc-CVE-2026-134842` | CVE-2026-134842, `org.postgresql:postgresql` < 42.7.15 (SQL injection) | `preferQueryMode=simple`: no `preferQueryMode` / `PREFER_QUERY_MODE` in the application's files, classes or pod config |
 
-Cost: an image is pulled a second time, once per digest and operator restart, only when one of its findings is covered by a rule. Large archives are spooled to `/tmp`.
+Cost:
+- An image is pulled a second time, once per digest and operator restart, and only when one of its findings is covered by a rule.
+- Searches run one at a time. Waiting for a slot counts toward the scan timeout, so a slow image can't hold up others for longer than that.
+- Archives over 16 MiB are spooled to `/tmp/heimdall-evidence`, which is cleared at startup. That's at most 512 MiB for the outer archive plus 256 MiB per nesting level.
 
 ## Metrics
 
