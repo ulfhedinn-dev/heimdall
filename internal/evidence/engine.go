@@ -64,20 +64,29 @@ type Engine struct {
 	// pod running the image is in one of these namespaces.
 	AutoNamespaces map[string]bool
 
-	// ImageTimeout bounds one image search. Zero means 10 minutes.
+	// ImageTimeout bounds one image search, including the wait for an
+	// earlier search to finish. Zero means 10 minutes.
 	ImageTimeout time.Duration
 
 	// Clock is overridable for tests. Zero means time.Now.
 	Clock func() time.Time
 
 	// The image filesystem never changes for a digest, so its result is
-	// kept per digest and rule version. Searches run one at a time.
-	mu    sync.Mutex
-	cache map[string]ImageResult
+	// kept per digest and rule version. A failed search is retried after
+	// failureBackoff. Searches run one at a time (slot).
+	mu       sync.Mutex
+	cache    map[string]ImageResult
+	failures map[string]time.Time
+	slot     chan struct{}
+	slotOnce sync.Once
 }
 
-// maxCachedImages bounds the image result cache; it is cleared when full.
+// maxCachedImages bounds the image result caches; they are cleared when full.
 const maxCachedImages = 512
+
+// failureBackoff is how long a failed image search is not retried, so an
+// image that can't be pulled isn't pulled again on every scan.
+const failureBackoff = 6 * time.Hour
 
 // Assess sets an Assessment on every finding a rule covers. It never fails:
 // evidence it cannot gather makes the verdict Unknown.
@@ -149,9 +158,9 @@ func (e *Engine) assessRule(ctx context.Context, inv *heimdallv1alpha1.ImageInve
 	}
 	a.Evidence = []string{
 		fmt.Sprintf("no reference to %s (patterns %s)", rule.Condition, strings.Join(rule.Patterns, ", ")),
-		fmt.Sprintf("image: %d files and %d archive entries searched; %s excluded", img.Files, img.Entries, strings.Join(rule.ExcludePaths, ", ")),
+		fmt.Sprintf("image: %d files and %d archive/compressed entries searched; excluded: %s", img.Files, img.Entries, excludedText(rule)),
 		fmt.Sprintf("pods: command, args, env and %d ConfigMap(s) of %s; %s", pods.ConfigMaps, strings.Join(pods.Pods, ", "), secrets),
-		"not covered: config built at runtime from other sources, server-side standard_conforming_strings",
+		"not covered: values assembled at runtime (string building, reflection), config fetched from services other than those detected, server-side standard_conforming_strings",
 	}
 	a.Applied = e.applies(rule, pods.Namespaces)
 	return a
@@ -178,10 +187,8 @@ func (e *Engine) image(ctx context.Context, inv *heimdallv1alpha1.ImageInventory
 		return ImageResult{}, fmt.Errorf("no image source configured")
 	}
 	key := fmt.Sprintf("%s|%s|%d", inv.Spec.ImageDigest, rule.ID, rule.Version)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if res, ok := e.cache[key]; ok {
-		return res, nil
+	if res, err, ok := e.cached(key); ok {
+		return res, err
 	}
 	timeout := e.ImageTimeout
 	if timeout <= 0 {
@@ -189,17 +196,51 @@ func (e *Engine) image(ctx context.Context, inv *heimdallv1alpha1.ImageInventory
 	}
 	ictx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	res, err := e.Images.Inspect(ictx, inv.Spec.ImageRef, inv.Spec.ImageDigest, auth, rule)
-	if err != nil {
-		inspectionsTotal.WithLabelValues("error").Inc()
-		return ImageResult{}, err
+
+	// One search at a time; the wait counts toward the timeout, so a slow
+	// image delays other assessments by at most ImageTimeout.
+	e.slotOnce.Do(func() { e.slot = make(chan struct{}, 1) })
+	select {
+	case e.slot <- struct{}{}:
+		defer func() { <-e.slot }()
+	case <-ictx.Done():
+		return ImageResult{}, fmt.Errorf("another image search is still running")
 	}
-	inspectionsTotal.WithLabelValues("success").Inc()
+	if res, err, ok := e.cached(key); ok {
+		return res, err
+	}
+
+	res, err := e.Images.Inspect(ictx, inv.Spec.ImageRef, inv.Spec.ImageDigest, auth, rule)
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.cache == nil || len(e.cache) >= maxCachedImages {
 		e.cache = map[string]ImageResult{}
 	}
+	if e.failures == nil || len(e.failures) >= maxCachedImages {
+		e.failures = map[string]time.Time{}
+	}
+	if err != nil {
+		inspectionsTotal.WithLabelValues("error").Inc()
+		e.failures[key] = e.now()
+		return ImageResult{}, err
+	}
+	inspectionsTotal.WithLabelValues("success").Inc()
+	delete(e.failures, key)
 	e.cache[key] = res
 	return res, nil
+}
+
+// cached returns a cached result, or the error of a recent failed search.
+func (e *Engine) cached(key string) (ImageResult, error, bool) { //nolint:revive // the bool reports a cache hit
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if res, ok := e.cache[key]; ok {
+		return res, nil, true
+	}
+	if at, ok := e.failures[key]; ok && e.now().Sub(at) < failureBackoff {
+		return ImageResult{}, fmt.Errorf("search failed at %s; retried after %s", at.UTC().Format(time.RFC3339), failureBackoff), true
+	}
+	return ImageResult{}, nil, false
 }
 
 func (e *Engine) now() time.Time {
@@ -207,6 +248,15 @@ func (e *Engine) now() time.Time {
 		return e.Clock()
 	}
 	return time.Now()
+}
+
+func excludedText(rule *Rule) string {
+	var parts []string
+	for _, c := range rule.ExcludeClasses {
+		parts = append(parts, c+"*.class")
+	}
+	parts = append(parts, rule.ExcludePaths...)
+	return strings.Join(parts, ", ")
 }
 
 func describeHits(hits []Hit) []string {

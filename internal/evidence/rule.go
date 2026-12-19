@@ -32,9 +32,14 @@ type Rule struct {
 	// UnknownPatterns mean configuration may be loaded from somewhere Heimdall
 	// cannot inspect (e.g. a config server), which makes the verdict Unknown.
 	UnknownPatterns []string
-	// ExcludePaths are path fragments, inside the image or an archive, whose
-	// content is not searched: typically the vulnerable library itself, which
-	// necessarily mentions its own setting.
+	// ExcludeClasses are package path fragments (e.g. "org/postgresql/")
+	// whose .class files are not searched: the vulnerable library's own code,
+	// which necessarily mentions its own setting. Other files under these
+	// paths are searched, since applications can ship resources there that
+	// the library reads.
+	ExcludeClasses []string
+	// ExcludePaths are path fragments whose files are not searched at all,
+	// e.g. the library's Maven metadata.
 	ExcludePaths []string
 	// Justification is the OpenVEX justification for a NotAffected verdict.
 	Justification string
@@ -50,6 +55,13 @@ func (r *Rule) excluded(path string) bool {
 	for _, p := range r.ExcludePaths {
 		if strings.Contains(path, p) {
 			return true
+		}
+	}
+	if strings.HasSuffix(path, ".class") {
+		for _, p := range r.ExcludeClasses {
+			if strings.Contains(path, p) {
+				return true
+			}
 		}
 	}
 	return false
@@ -80,7 +92,9 @@ func containsFold(list []string, s string) bool {
 // its image or its pod configuration. The setting can be given as a JDBC URL
 // parameter, a driver property, a DataSource setter (setPreferQueryMode),
 // PGProperty.PREFER_QUERY_MODE or a relaxed-binding environment variable;
-// all of these contain one of the patterns.
+// all of these contain one of the patterns. The driver also reads
+// org/postgresql/driverconfig.properties from the application's classpath,
+// so only the driver's classes are excluded, not resources at that path.
 var PgJDBCSimpleQueryMode = Rule{
 	ID:        "pgjdbc-CVE-2026-134842",
 	Version:   1,
@@ -88,12 +102,19 @@ var PgJDBCSimpleQueryMode = Rule{
 	Packages:  []string{"org.postgresql:postgresql"},
 	Condition: "preferQueryMode=simple",
 	Patterns:  []string{"preferquerymode", "prefer_query_mode"},
-	// Spring Cloud Config clients load properties from a server at runtime.
-	UnknownPatterns: []string{"configserver:", "spring.cloud.config.uri", "spring_cloud_config_uri"},
-	// The driver itself (also when shaded into a fat jar, or as exploded
-	// classes) and its Maven metadata.
-	ExcludePaths:  []string{"org/postgresql/", "META-INF/maven/org.postgresql/"},
-	Justification: "vulnerable_code_cannot_be_controlled_by_adversary",
+	// Config clients that load properties from a service at runtime: Spring
+	// Cloud Config, Spring Cloud Kubernetes, Consul and Vault.
+	UnknownPatterns: []string{
+		"configserver:", "spring.cloud.config.uri", "spring_cloud_config_uri",
+		"spring.cloud.kubernetes.config", "spring_cloud_kubernetes_config",
+		"spring.cloud.consul.config", "spring_cloud_consul_config",
+		"spring.cloud.vault", "spring_cloud_vault",
+	},
+	// The driver's classes (also when shaded into a fat jar or relocated
+	// under another prefix, or as exploded classes) and its Maven metadata.
+	ExcludeClasses: []string{"org/postgresql/"},
+	ExcludePaths:   []string{"META-INF/maven/org.postgresql/"},
+	Justification:  "vulnerable_code_cannot_be_controlled_by_adversary",
 }
 
 // DefaultRules are the rules shipped with Heimdall.

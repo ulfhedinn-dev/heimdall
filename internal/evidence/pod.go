@@ -114,6 +114,9 @@ func (pi *podInspection) container(pod *corev1.Pod, c *corev1.Container) {
 		if e.ValueFrom == nil {
 			continue
 		}
+		if e.ValueFrom.FieldRef != nil {
+			pi.podMetadata(pod)
+		}
 		if ref := e.ValueFrom.ConfigMapKeyRef; ref != nil {
 			pi.configMap(pod.Namespace, ref.Name, ref.Optional)
 		}
@@ -146,19 +149,87 @@ func (pi *podInspection) container(pod *corev1.Pod, c *corev1.Container) {
 			pi.configMap(pod.Namespace, v.ConfigMap.Name, v.ConfigMap.Optional)
 		case v.Secret != nil:
 			pi.secret(pod.Namespace, v.Secret.SecretName, v.Secret.Optional)
+		case v.DownwardAPI != nil:
+			pi.podMetadata(pod)
 		case v.Projected != nil:
 			for _, s := range v.Projected.Sources {
-				if s.ConfigMap != nil {
+				switch {
+				case s.ConfigMap != nil:
 					pi.configMap(pod.Namespace, s.ConfigMap.Name, s.ConfigMap.Optional)
-				}
-				if s.Secret != nil {
+				case s.Secret != nil:
 					pi.secret(pod.Namespace, s.Secret.Name, s.Secret.Optional)
+				case s.DownwardAPI != nil:
+					pi.podMetadata(pod)
+				case s.ServiceAccountToken != nil, s.ClusterTrustBundle != nil:
+					// Credentials and CA bundles, not configuration.
+				default:
+					pi.gap("%s: projected volume %s has a source that is not inspected", where, v.Name)
 				}
 			}
-		case v.CSI != nil:
-			pi.gap("%s: CSI volume %s (driver %s) not inspected", where, v.Name, v.CSI.Driver)
+		case v.EmptyDir != nil:
+			// Scratch space written by the application itself, whose code
+			// is in the image, unless another container also mounts it and
+			// may write configuration there (e.g. an init container).
+			if other := otherMounter(pod, c.Name, v.Name); other != "" {
+				pi.gap("%s: emptyDir %s is shared with container %s, which may write config at runtime", where, v.Name, other)
+			}
+		default:
+			pi.gap("%s: %s volume %s not inspected", where, volumeType(v), v.Name)
 		}
 	}
+}
+
+// podMetadata searches the pod's labels and annotations, which env fieldRefs
+// and Downward API volumes expose to the container.
+func (pi *podInspection) podMetadata(pod *corev1.Pod) {
+	key := "meta/" + pod.Namespace + "/" + pod.Name
+	if pi.seen[key] {
+		return
+	}
+	pi.seen[key] = true
+	where := fmt.Sprintf("pod %s/%s ", pod.Namespace, pod.Name)
+	for _, k := range sortedKeys(pod.Labels) {
+		pi.text(k+"="+pod.Labels[k], where+"label "+k)
+	}
+	for _, k := range sortedKeys(pod.Annotations) {
+		pi.text(k+"="+pod.Annotations[k], where+"annotation "+k)
+	}
+}
+
+// otherMounter returns another container (init, regular or sidecar) that
+// mounts the volume, or "".
+func otherMounter(pod *corev1.Pod, self, volume string) string {
+	for _, list := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, c := range list {
+			if c.Name == self {
+				continue
+			}
+			for _, m := range c.VolumeMounts {
+				if m.Name == volume {
+					return c.Name
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func volumeType(v *corev1.Volume) string {
+	switch {
+	case v.PersistentVolumeClaim != nil:
+		return "persistentVolumeClaim"
+	case v.HostPath != nil:
+		return "hostPath"
+	case v.NFS != nil:
+		return "nfs"
+	case v.CSI != nil:
+		return "CSI (driver " + v.CSI.Driver + ")"
+	case v.Ephemeral != nil:
+		return "ephemeral"
+	case v.Image != nil:
+		return "image"
+	}
+	return "unsupported"
 }
 
 func (pi *podInspection) configMap(ns, name string, optional *bool) {
