@@ -160,6 +160,15 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if r.Assessor != nil {
 		r.Assessor.Assess(ctx, &inv, report, auth)
+		// A retired finding must be announced again if the verdict is later
+		// withdrawn, so the alerter's own deduplication forgets it.
+		if f, ok := r.Alerter.(alert.Forgetter); ok {
+			for _, finding := range report.Findings {
+				if finding.Retired() {
+					f.Forget(report.ImageDigest, finding.VulnID, finding.PackageName)
+				}
+			}
+		}
 	}
 
 	newFindings, err := r.upsertReport(ctx, &inv, report)
@@ -520,10 +529,11 @@ func newFindingsSince(findings []scanner.Finding, existing map[string]*metav1.Ti
 
 func (r *ImageScanReconciler) updateInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) error {
 	critical, high, medium, low, _ := scanner.Summarize(scanner.Actionable(rep.Findings))
-	notAffected, _ := countVerdicts(rep.Findings)
+	notAffected, suggested := countVerdicts(rep.Findings)
 	return r.updateStatus(ctx, inv.Name, func(fresh *heimdallv1alpha1.ImageInventory) {
 		r.applyScanStatus(fresh, inv.Spec.ImageRef, critical, high, medium, low)
 		fresh.Status.NotAffectedCount = notAffected
+		fresh.Status.SuggestedNotAffectedCount = suggested
 	})
 }
 
