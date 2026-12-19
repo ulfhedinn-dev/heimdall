@@ -197,10 +197,14 @@ func main() {
 	}
 	var assessor controller.Assessor
 	if fpMode != evidence.ModeOff {
+		images := &evidence.RegistryImageSource{Platform: v1.Platform{OS: "linux", Architecture: goruntime.GOARCH}}
+		if err := images.ResetTempDir(); err != nil {
+			setupLog.Error(err, "reset false-positive temp dir; large archives will be reported as not searched")
+		}
 		assessor = &evidence.Engine{
 			Rules:          evidence.DefaultRules(),
 			Mode:           fpMode,
-			Images:         &evidence.RegistryImageSource{Platform: v1.Platform{OS: "linux", Architecture: goruntime.GOARCH}},
+			Images:         images,
 			Pods:           &evidence.PodInspector{Pods: mgr.GetClient(), Objects: mgr.GetAPIReader(), ReadSecrets: cfg.falsePositiveReadSecrets},
 			AutoRules:      csvSet(cfg.falsePositiveAutoRules),
 			AutoNamespaces: csvSet(cfg.falsePositiveAutoNamespaces),
