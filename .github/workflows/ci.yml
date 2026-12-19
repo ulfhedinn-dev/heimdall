@@ -52,7 +52,15 @@ jobs:
       - run: go mod download
       - run: go vet ./...
       - run: go test -race -count=1 -coverprofile=cover.out ./...
-      - run: go tool cover -func=cover.out | tail -1
+      - name: Coverage floor
+        env:
+          # Total was 63.3% when this was added; raise as coverage grows.
+          MIN_COVERAGE: "60.0"
+        run: |
+          total=$(go tool cover -func=cover.out | awk '/^total:/ {sub("%","",$3); print $3}')
+          echo "total coverage: ${total}% (floor ${MIN_COVERAGE}%)"
+          awk -v t="$total" -v m="$MIN_COVERAGE" 'BEGIN { exit (t+0 >= m+0) ? 0 : 1 }' \
+            || { echo "::error::coverage ${total}% is below the ${MIN_COVERAGE}% floor"; exit 1; }
       - name: Generated code and CRDs are up to date
         run: make verify-generated
 
