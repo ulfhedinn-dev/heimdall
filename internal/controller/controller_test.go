@@ -3,6 +3,9 @@ package controller
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -18,8 +21,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
+	"github.com/ulfhedinn-dev/heimdall/internal/alert"
 	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
 )
 
@@ -664,4 +669,63 @@ func TestToAPIAssessmentBoundsEvidence(t *testing.T) {
 	if got.AssessedAt != nil {
 		t.Fatal("zero AssessedAt should stay unset")
 	}
+}
+
+// A finding alerted, then retired, then no longer retired is announced again,
+// even though the Slack alerter deduplicates findings for 7 days itself.
+func TestImageScanReconcilerReannouncesWithdrawnVerdict(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var posts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		b, _ := io.ReadAll(req.Body)
+		mu.Lock()
+		posts = append(posts, string(b))
+		mu.Unlock()
+	}))
+	defer srv.Close()
+
+	inv := testInventory(1)
+	c := newClient(t, inv)
+	sc := &fakeScanner{findings: []scanner.Finding{{VulnID: "CVE-2", Severity: scanner.SeverityHigh, PackageName: "org.postgresql:postgresql"}}}
+	as := &fakeAssessor{verdicts: map[string]scanner.Assessment{}}
+	now := time.Now()
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Assessor: as,
+		Alerter: alert.NewSlackAlerter(srv.URL, heimdallv1alpha1.SeverityHigh), Interval: time.Hour, Clock: func() time.Time { return now }}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: inv.Name}}
+	scan := func(v *scanner.Assessment) {
+		t.Helper()
+		delete(as.verdicts, "CVE-2")
+		if v != nil {
+			as.verdicts["CVE-2"] = *v
+		}
+		now = now.Add(2 * time.Hour)
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scan(nil) // alerted
+	scan(&scanner.Assessment{Status: scanner.AssessmentNotAffected, Applied: true, Rule: "r1"})
+	scan(&scanner.Assessment{Status: scanner.AssessmentUnknown, Rule: "r1"})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(posts) != 2 || !strings.Contains(posts[0], "CVE-2") || !strings.Contains(posts[1], "CVE-2") {
+		t.Fatalf("posts = %q", posts)
+	}
+}
+
+func TestStatusFindingsRestoresVerdictGauges(t *testing.T) {
+	inv := testInventory(0)
+	inv.Name = "img-gauges"
+	inv.Status = heimdallv1alpha1.ImageInventoryStatus{LastScannedAt: &metav1.Time{Time: time.Now()}, ScanResult: heimdallv1alpha1.ScanResultVulnerable,
+		NotAffectedCount: 2, SuggestedNotAffectedCount: 3}
+	recordStatusFindings(inv)
+	if got := testutil.ToFloat64(imageNotAffected.WithLabelValues(inv.Name, inv.Spec.ImageRef, "true")); got != 2 {
+		t.Errorf("applied = %v", got)
+	}
+	if got := testutil.ToFloat64(imageNotAffected.WithLabelValues(inv.Name, inv.Spec.ImageRef, "false")); got != 3 {
+		t.Errorf("suggested = %v", got)
+	}
+	forgetFindings(inv)
 }
