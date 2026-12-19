@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/google/go-containerregistry/pkg/authn"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
 	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
@@ -542,5 +545,123 @@ func TestImageScanReconcilerClearsPendingWhenNothingToAnnounce(t *testing.T) {
 	now = now.Add(time.Minute)
 	if _, err := r.Reconcile(ctx, req); err != nil || sc.calls != calls {
 		t.Fatalf("rescanned after pending cleared: calls %d -> %d err=%v", calls, sc.calls, err)
+	}
+}
+
+// fakeAssessor gives each listed vulnerability the configured verdict.
+type fakeAssessor struct {
+	verdicts map[string]scanner.Assessment
+	calls    int
+}
+
+func (a *fakeAssessor) Assess(_ context.Context, _ *heimdallv1alpha1.ImageInventory, rep *scanner.Report, _ authn.Authenticator) {
+	a.calls++
+	for i := range rep.Findings {
+		if v, ok := a.verdicts[rep.Findings[i].VulnID]; ok {
+			v := v
+			rep.Findings[i].Assessment = &v
+		}
+	}
+}
+
+func TestImageScanReconcilerHandlesVerdicts(t *testing.T) {
+	ctx := context.Background()
+	inv := testInventory(1)
+	c := newClient(t, inv)
+	sc := &fakeScanner{findings: []scanner.Finding{
+		{VulnID: "CVE-1", Severity: scanner.SeverityCritical, PackageName: "openssl"},
+		{VulnID: "CVE-2", Severity: scanner.SeverityHigh, PackageName: "org.postgresql:postgresql"},
+		{VulnID: "CVE-3", Severity: scanner.SeverityHigh, PackageName: "zlib"},
+	}}
+	retired := scanner.Assessment{Status: scanner.AssessmentNotAffected, Applied: true, Rule: "r1", RuleVersion: 1,
+		Justification: "vulnerable_code_cannot_be_controlled_by_adversary", Evidence: []string{"no match"}, AssessedAt: time.Now()}
+	suggested := scanner.Assessment{Status: scanner.AssessmentNotAffected, Rule: "r2"}
+	as := &fakeAssessor{verdicts: map[string]scanner.Assessment{"CVE-2": retired, "CVE-3": suggested}}
+	al := &recordingAlerter{}
+	now := time.Now()
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Alerter: al, Assessor: as, Interval: time.Hour, Clock: func() time.Time { return now }}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: inv.Name}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	// The retired finding is not alerted; the suggested one still is.
+	if len(al.reports) != 1 || len(al.reports[0].Findings) != 2 {
+		t.Fatalf("alerts = %+v", al.reports)
+	}
+	for _, f := range al.reports[0].Findings {
+		if f.VulnID == "CVE-2" {
+			t.Fatalf("retired finding alerted: %+v", f)
+		}
+	}
+
+	var got heimdallv1alpha1.ImageInventory
+	if err := c.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.CriticalCount != 1 || got.Status.HighCount != 1 || got.Status.NotAffectedCount != 1 {
+		t.Fatalf("inventory status = %+v", got.Status)
+	}
+	var report heimdallv1alpha1.VulnerabilityReport
+	if err := c.Get(ctx, types.NamespacedName{Name: reportNameForDigest(digestA)}, &report); err != nil {
+		t.Fatal(err)
+	}
+	s := report.Status.Summary
+	if s.Critical != 1 || s.High != 1 || s.NotAffected != 1 || s.SuggestedNotAffected != 1 {
+		t.Fatalf("summary = %+v", s)
+	}
+	// The retired finding stays in the report, with its verdict.
+	var stored *heimdallv1alpha1.Finding
+	for i := range report.Spec.Findings {
+		if report.Spec.Findings[i].VulnID == "CVE-2" {
+			stored = &report.Spec.Findings[i]
+		}
+	}
+	if stored == nil || stored.Assessment == nil || !stored.Assessment.Applied || stored.Assessment.Status != heimdallv1alpha1.AssessmentNotAffected ||
+		stored.Assessment.Rule != "r1" || stored.Assessment.AssessedAt == nil || len(stored.Assessment.Evidence) != 1 {
+		t.Fatalf("stored retired finding = %+v", stored)
+	}
+	// Retired findings don't count toward the SLA.
+	for _, f := range r.findingsFor(ctx, &got) {
+		if f.Severity == "HIGH" && f.Fixable {
+			t.Fatalf("unexpected SLA finding %+v", f)
+		}
+	}
+	if n := len(r.findingsFor(ctx, &got)); n != 2 {
+		t.Fatalf("SLA findings = %d, want 2", n)
+	}
+
+	// Next scan: the evidence changed and CVE-2 is affected after all. It
+	// was never announced, so it is alerted now.
+	now = now.Add(2 * time.Hour)
+	as.verdicts["CVE-2"] = scanner.Assessment{Status: scanner.AssessmentAffected, Rule: "r1"}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if len(al.reports) != 2 || len(al.reports[1].Findings) != 1 || al.reports[1].Findings[0].VulnID != "CVE-2" {
+		t.Fatalf("flip alerts = %+v", al.reports[len(al.reports)-1])
+	}
+	if err := c.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.HighCount != 2 || got.Status.NotAffectedCount != 0 {
+		t.Fatalf("inventory status after flip = %+v", got.Status)
+	}
+}
+
+func TestToAPIAssessmentBoundsEvidence(t *testing.T) {
+	if toAPIAssessment(nil) != nil {
+		t.Fatal("nil assessment")
+	}
+	ev := make([]string, 30)
+	for i := range ev {
+		ev[i] = strings.Repeat("x", 300)
+	}
+	got := toAPIAssessment(&scanner.Assessment{Status: scanner.AssessmentUnknown, Rule: "r", Evidence: ev})
+	if len(got.Evidence) != maxEvidence || got.Evidence[maxEvidence-1] != "…and 11 more" || len(got.Evidence[0]) > 256+len("…") {
+		t.Fatalf("evidence = %d lines, last %q", len(got.Evidence), got.Evidence[len(got.Evidence)-1])
+	}
+	if got.AssessedAt != nil {
+		t.Fatal("zero AssessedAt should stay unset")
 	}
 }
