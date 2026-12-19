@@ -288,7 +288,7 @@ func decompress(k kind, r io.Reader) (io.Reader, func(), error) {
 	case kindXz:
 		// dictMax bounds decoder memory; a stream asking for more fails to
 		// decode (ErrMemlimit) and is reported as a gap.
-		xr, err := xz.NewReader(r, maxDecoderWindow)
+		xr, err := xz.NewReader(&noDataWithEOF{r: r}, maxDecoderWindow)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -352,18 +352,21 @@ func (w *walker) prefixed(r io.Reader, size int64, where string, depth int) erro
 	if _, ok := zipCentralDirSize(ra, n); !ok {
 		return w.search(io.NewSectionReader(ra, 0, n), where)
 	}
-	head := make([]byte, min(n, maxScriptPrefix))
-	if _, err := ra.ReadAt(head, 0); err != nil && !errors.Is(err, io.EOF) {
-		w.gap("%s: %v", where, err)
-		return nil
+	// The prefix runs up to the first entry's data, so the whole launch
+	// script is searched (plus a few local-header bytes, which are harmless).
+	prefixLen := n
+	if zr, err := zip.NewReader(ra, n); err == nil {
+		for _, f := range zr.File {
+			if off, err := f.DataOffset(); err == nil && off < prefixLen {
+				prefixLen = off
+			}
+		}
 	}
-	prefix := head
-	if i := bytes.Index(head, []byte("PK\x03\x04")); i >= 0 {
-		prefix = head[:i]
-	} else {
+	if prefixLen > maxScriptPrefix {
 		w.gap("%s: data before the zip archive longer than %d MiB not searched", where, maxScriptPrefix>>20)
+		prefixLen = maxScriptPrefix
 	}
-	if err := w.search(bytes.NewReader(prefix), where+" (launch script)"); err != nil {
+	if err := w.search(io.NewSectionReader(ra, 0, prefixLen), where+" (launch script)"); err != nil {
 		return err
 	}
 	w.zip(ra, n, where, depth+1)
@@ -524,25 +527,55 @@ func (t *tailWriter) Write(p []byte) (int, error) {
 }
 
 // endsWithZip reports whether a stream of size n whose last bytes are tail
-// ends with a non-empty zip archive: an end-of-central-directory record that
-// closes the stream exactly and points at a directory inside it. Code that
-// merely contains the signature (zip libraries) doesn't match.
+// ends with a zip archive, as zip readers find one: an end-of-central-
+// directory record near the end (trailing bytes allowed) whose fields are
+// consistent. Code that merely contains the signature (zip libraries) almost
+// never has a valid record after it: single-disk fields must be zero and the
+// entry counts must agree.
 func endsWithZip(tail []byte, n int64) bool {
 	for i := len(tail) - 22; i >= 0; i-- {
 		if !bytes.Equal(tail[i:i+4], []byte("PK\x05\x06")) {
 			continue
 		}
 		rec := tail[i:]
-		commentLen := int(binary.LittleEndian.Uint16(rec[20:]))
-		if 22+commentLen != len(rec) {
-			continue
-		}
+		disk := binary.LittleEndian.Uint16(rec[4:])
+		cdDisk := binary.LittleEndian.Uint16(rec[6:])
+		entriesHere := binary.LittleEndian.Uint16(rec[8:])
 		entries := binary.LittleEndian.Uint16(rec[10:])
 		cdSize := int64(binary.LittleEndian.Uint32(rec[12:]))
+		commentLen := int(binary.LittleEndian.Uint16(rec[20:]))
 		eocdAt := n - int64(len(rec))
-		return entries > 0 && cdSize > 0 && cdSize <= eocdAt
+		if disk != 0 || cdDisk != 0 || entriesHere != entries || entries == 0 || 22+commentLen > len(rec) {
+			continue
+		}
+		if entries == 0xffff || cdSize == 0xffffffff {
+			return true // zip64: the real values are in the zip64 record
+		}
+		if cdSize > 0 && cdSize <= eocdAt {
+			return true
+		}
 	}
 	return false
+}
+
+// noDataWithEOF delivers a final read's data and its io.EOF in separate
+// calls. archive/tar returns both at once at the end of an entry, and the
+// xz reader drops any stream after the first when it sees that.
+type noDataWithEOF struct {
+	r   io.Reader
+	eof bool
+}
+
+func (e *noDataWithEOF) Read(p []byte) (int, error) {
+	if e.eof {
+		return 0, io.EOF
+	}
+	n, err := e.r.Read(p)
+	if n > 0 && errors.Is(err, io.EOF) {
+		e.eof = true
+		return n, nil
+	}
+	return n, err
 }
 
 func (w *walker) gap(format string, args ...any) {
