@@ -30,7 +30,7 @@ func applyOverrides(findings []scanner.Finding, digest string, overrides []heimd
 			if o.Spec.PackageName != "" && o.Spec.PackageName != f.PackageName {
 				continue
 			}
-			if o.Spec.ExpiresAt != nil && !o.Spec.ExpiresAt.Time.After(now) {
+			if o.Spec.ExpiresAt != nil && !o.Spec.ExpiresAt.After(now) {
 				continue
 			}
 			if best == nil || moreSpecific(o, best) {
@@ -49,7 +49,7 @@ func moreSpecific(a, b *heimdallv1alpha1.VerdictOverride) bool {
 	if (a.Spec.PackageName != "") != (b.Spec.PackageName != "") {
 		return a.Spec.PackageName != ""
 	}
-	return a.CreationTimestamp.Time.After(b.CreationTimestamp.Time)
+	return a.CreationTimestamp.After(b.CreationTimestamp.Time)
 }
 
 func applyOverride(f *scanner.Finding, o *heimdallv1alpha1.VerdictOverrideSpec, now time.Time) {
