@@ -47,7 +47,7 @@ generate: $(CONTROLLER_GEN)
 # Regenerate the chart's CRDs from the Go API types.
 .PHONY: manifests
 manifests: $(CONTROLLER_GEN)
-	CONTROLLER_GEN=$(CONTROLLER_GEN) ./hack/gen-chart-crds.sh
+	CONTROLLER_GEN=$(CONTROLLER_GEN) bash ./hack/gen-chart-crds.sh
 
 # Fail if generated code or CRDs are out of date (used by CI).
 .PHONY: verify-generated

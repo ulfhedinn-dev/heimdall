@@ -616,4 +616,130 @@ spec:
     storage: true
     subresources:
       status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "heimdall.labels" . | nindent 4 }}
+  name: verdictoverrides.heimdall.ulfhedinn.dev
+spec:
+  group: heimdall.ulfhedinn.dev
+  names:
+    kind: VerdictOverride
+    listKind: VerdictOverrideList
+    plural: verdictoverrides
+    shortNames:
+    - verdictoverride
+    singular: verdictoverride
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.vulnID
+      name: Vuln
+      type: string
+    - jsonPath: .spec.decision
+      name: Decision
+      type: string
+    - jsonPath: .spec.actor
+      name: Actor
+      type: string
+    - jsonPath: .spec.expiresAt
+      name: Expires
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          VerdictOverride records an operator's decision about a finding. It takes
+          precedence over Heimdall's rule-based verdict while it has not expired.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: VerdictOverrideSpec is an operator's decision about one finding.
+            properties:
+              actor:
+                description: Actor is who made the decision (set by the UI from the
+                  verified identity).
+                minLength: 1
+                type: string
+              decision:
+                description: Decision is what the operator decided.
+                enum:
+                - Accept
+                - Reject
+                - NotAffected
+                type: string
+              expiresAt:
+                description: 'ExpiresAt, when set, ends the decision: afterwards Heimdall''s
+                  own verdict stands.'
+                format: date-time
+                type: string
+              imageDigest:
+                description: ImageDigest is the sha256 digest the decision applies
+                  to.
+                pattern: ^sha256:[a-f0-9]{64}$
+                type: string
+              justification:
+                description: Justification is the OpenVEX justification. Required
+                  for NotAffected.
+                enum:
+                - component_not_present
+                - vulnerable_code_not_present
+                - vulnerable_code_not_in_execute_path
+                - vulnerable_code_cannot_be_controlled_by_adversary
+                - inline_mitigations_already_exist
+                type: string
+              packageName:
+                description: |-
+                  PackageName narrows the decision to one package. Empty means every
+                  package of the image with this vulnerability.
+                type: string
+              reason:
+                description: Reason is the operator's free-text explanation.
+                maxLength: 1024
+                minLength: 1
+                type: string
+              vulnID:
+                description: VulnID is the vulnerability the decision applies to.
+                minLength: 1
+                type: string
+            required:
+            - actor
+            - decision
+            - imageDigest
+            - reason
+            - vulnID
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: justification is required for a NotAffected decision
+          rule: self.spec.decision != 'NotAffected' || has(self.spec.justification)
+    served: true
+    storage: true
+    subresources: {}
 {{- end }}

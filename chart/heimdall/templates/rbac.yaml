@@ -31,6 +31,10 @@ rules:
       - imageinventories
       - vulnerabilityreports
     verbs: [get, list, watch, create, update, patch, delete]
+  # Operator decisions are written by the UI; the operator only reads them.
+  - apiGroups: ["heimdall.ulfhedinn.dev"]
+    resources: [verdictoverrides]
+    verbs: [get, list, watch]
   - apiGroups: ["heimdall.ulfhedinn.dev"]
     resources:
       - imageinventories/status

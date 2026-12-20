@@ -160,13 +160,14 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if r.Assessor != nil {
 		r.Assessor.Assess(ctx, &inv, report, auth)
-		// A retired finding must be announced again if the verdict is later
-		// withdrawn, so the alerter's own deduplication forgets it.
-		if f, ok := r.Alerter.(alert.Forgetter); ok {
-			for _, finding := range report.Findings {
-				if finding.Retired() {
-					f.Forget(report.ImageDigest, finding.VulnID, finding.PackageName)
-				}
+	}
+	applyOverrides(report.Findings, report.ImageDigest, r.listOverrides(ctx), r.now())
+	// A retired finding must be announced again if the verdict is later
+	// withdrawn, so the alerter's own deduplication forgets it.
+	if f, ok := r.Alerter.(alert.Forgetter); ok {
+		for _, finding := range report.Findings {
+			if finding.Retired() {
+				f.Forget(report.ImageDigest, finding.VulnID, finding.PackageName)
 			}
 		}
 	}

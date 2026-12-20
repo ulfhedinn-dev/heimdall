@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 "${CONTROLLER_GEN:-bin/controller-gen}" crd paths="./api/..." output:crd:artifacts:config="$tmp"
 {
   echo '{{- if .Values.installCRDs }}'
-  for f in "$tmp"/heimdall.ulfhedinn.dev_imageinventories.yaml "$tmp"/heimdall.ulfhedinn.dev_vulnerabilityreports.yaml; do
+  for f in "$tmp"/heimdall.ulfhedinn.dev_imageinventories.yaml "$tmp"/heimdall.ulfhedinn.dev_vulnerabilityreports.yaml "$tmp"/heimdall.ulfhedinn.dev_verdictoverrides.yaml; do
     echo '---'
     sed -e '/^---$/d' \
         -e 's/^    controller-gen.kubebuilder.io\/version: \(.*\)$/    controller-gen.kubebuilder.io\/version: \1\n    helm.sh\/resource-policy: keep/' \
