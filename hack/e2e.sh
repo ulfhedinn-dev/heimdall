@@ -206,12 +206,10 @@ fi
 log "Checking idle handling on pod deletion"
 kubectl -n e2e delete deploy/vulnerable --wait=true
 wait_for "$INV inactive" bash -c "[[ \$(kubectl get imageinventory $INV -o jsonpath='{.status.active}') == false ]]"
+# status.active flips before status.state settles, so wait for the state itself.
+wait_for "$INV Idle or Stale" bash -c "[[ \$(kubectl get imageinventory $INV -o jsonpath='{.status.state}') =~ ^(Idle|Stale)\$ ]]"
 STATE=$(kubectl get imageinventory "$INV" -o jsonpath='{.status.state}')
 echo "state after deletion: $STATE"
-if [[ $STATE != Idle && $STATE != Stale ]]; then
-  echo "expected Idle or Stale after the workload was deleted, got '$STATE'" >&2
-  exit 1
-fi
 # The record and its report are kept (the image may run again).
 kubectl get vulnerabilityreport "$REPORT" >/dev/null
 if [[ -z $(kubectl get imageinventory "$INV" -o jsonpath='{.status.lastSeen}') ]]; then
