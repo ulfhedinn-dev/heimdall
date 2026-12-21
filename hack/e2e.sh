@@ -155,17 +155,67 @@ fi
 
 log "Checking alert delivery"
 wait_for "Slack payload for $VULN_IMAGE" bash -c "kubectl -n e2e logs deploy/webhook | grep '^WEBHOOK' | grep -q '$VULN_IMAGE'"
-kubectl -n e2e logs deploy/webhook | grep '^WEBHOOK' | grep "$VULN_IMAGE" | head -1 | cut -c1-300
+ALERT=$(kubectl -n e2e logs deploy/webhook | grep '^WEBHOOK' | grep -F "$VULN_IMAGE" | head -1)
+echo "${ALERT:0:300}"
+# The alert must name the image, say how many new findings there are, and list
+# real CVE ids with severities.
+assert_alert() {
+  if ! grep -Fq -- "$1" <<<"$ALERT"; then
+    echo "alert is missing $2 ($1)" >&2
+    echo "$ALERT" >&2
+    exit 1
+  fi
+}
+assert_alert ":warning: *$VULN_IMAGE*" "the image header"
+assert_alert "new findings" "the finding count"
+assert_alert "CVE-" "a CVE id"
+if ! grep -Eq '\*(CRITICAL|HIGH)\*' <<<"$ALERT"; then
+  echo "alert lists no CRITICAL/HIGH finding" >&2
+  exit 1
+fi
 
 log "Checking metrics"
 metrics() { kubectl get --raw "/api/v1/namespaces/heimdall/services/heimdall-metrics:8080/proxy/metrics"; }
+# metric_value <series prefix>: sum of the values of series starting with the prefix.
+metric_value() { metrics | awk -v p="$1" 'index($0, p) == 1 { sum += $NF } END { print sum + 0 }'; }
+assert_metric_positive() {
+  local v; v=$(metric_value "$1")
+  echo "$1 = $v"
+  if ! awk -v v="$v" 'BEGIN { exit (v > 0) ? 0 : 1 }'; then
+    echo "expected $1 > 0" >&2
+    metrics | grep '^heimdall_' >&2 || true
+    exit 1
+  fi
+}
 wait_for "heimdall_scans_total{result=\"success\"}" bash -c "kubectl get --raw /api/v1/namespaces/heimdall/services/heimdall-metrics:8080/proxy/metrics | grep -q 'heimdall_scans_total{result=\"success\"}'"
-metrics | grep -E '^heimdall_(scans_total|alerts_total)' || true
-metrics | grep "^heimdall_image_vulnerabilities{.*inventory=\"$INV\"" || true
+assert_metric_positive 'heimdall_scans_total{result="success"}'
+assert_metric_positive 'heimdall_alerts_total{result="sent"}'
+# Prometheus renders labels in alphabetical order.
+SERIES="heimdall_image_vulnerabilities{image=\"$VULN_IMAGE\",inventory=\"$INV\",severity="
+HIGH_CRIT=$(awk -v a="$(metric_value "${SERIES}\"HIGH\"}")" -v b="$(metric_value "${SERIES}\"CRITICAL\"}")" 'BEGIN { print a + b }')
+echo "${SERIES}HIGH|CRITICAL} = $HIGH_CRIT"
+if ! awk -v v="$HIGH_CRIT" 'BEGIN { exit (v > 0) ? 0 : 1 }'; then
+  echo "expected HIGH/CRITICAL heimdall_image_vulnerabilities for $INV" >&2
+  metrics | grep '^heimdall_image_vulnerabilities' >&2 || true
+  exit 1
+fi
+# heimdall_scans_total{result="error"} is not asserted: the operator also scans kind's own system
+# images, which are loaded locally and cannot be pulled by digest, so errors for them are expected.
+# The scanned test image is covered by the Vulnerable status check above.
 
-log "Checking cleanup on pod deletion"
+log "Checking idle handling on pod deletion"
 kubectl -n e2e delete deploy/vulnerable --wait=true
 wait_for "$INV inactive" bash -c "[[ \$(kubectl get imageinventory $INV -o jsonpath='{.status.active}') == false ]]"
+# status.active flips before status.state settles, so wait for the state itself.
+wait_for "$INV Idle or Stale" bash -c "[[ \$(kubectl get imageinventory $INV -o jsonpath='{.status.state}') =~ ^(Idle|Stale)\$ ]]"
+STATE=$(kubectl get imageinventory "$INV" -o jsonpath='{.status.state}')
+echo "state after deletion: $STATE"
+# The record and its report are kept (the image may run again).
+kubectl get vulnerabilityreport "$REPORT" >/dev/null
+if [[ -z $(kubectl get imageinventory "$INV" -o jsonpath='{.status.lastSeen}') ]]; then
+  echo "expected status.lastSeen to be set" >&2
+  exit 1
+fi
 
 log "Inventory"
 kubectl get imageinventories
