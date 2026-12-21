@@ -24,7 +24,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
@@ -190,10 +189,10 @@ func main() {
 		setupLog.Error(err, "add readyz")
 		os.Exit(1)
 	}
-	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+	if err := mgr.Add(everyReplica{func(ctx context.Context) error {
 		ensureTrivyDB(ctx, trivy)
 		return nil
-	})); err != nil {
+	}}); err != nil {
 		setupLog.Error(err, "add trivy db runnable")
 		os.Exit(1)
 	}
@@ -277,6 +276,16 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+// everyReplica runs on standby replicas too: each pod needs the DB to be Ready,
+// and a standby that never becomes Ready would stall rollouts under leader
+// election.
+type everyReplica struct {
+	run func(context.Context) error
+}
+
+func (r everyReplica) Start(ctx context.Context) error { return r.run(ctx) }
+func (everyReplica) NeedLeaderElection() bool          { return false }
 
 // ensureTrivyDB fetches the vulnerability DB, retrying with backoff until it
 // succeeds or ctx ends. /readyz stays failing meanwhile.
