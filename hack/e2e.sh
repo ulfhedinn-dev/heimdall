@@ -128,7 +128,7 @@ helm upgrade --install heimdall chart/heimdall \
   --set slack.webhookUrl=http://webhook.e2e.svc:8080/ \
   --set scan.cooldownSeconds=2 \
   --set scan.intervalMinutes=60 \
-  --wait --timeout 180s
+  --wait --timeout 300s
 
 inventory_for() {
   kubectl get imageinventories -o jsonpath="{range .items[?(@.spec.imageRef==\"$1\")]}{.metadata.name}{end}"

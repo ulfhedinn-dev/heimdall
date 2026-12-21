@@ -4,8 +4,10 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	goruntime "runtime"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
@@ -146,10 +149,6 @@ func main() {
 		setupLog.Error(err, "add healthz")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		setupLog.Error(err, "add readyz")
-		os.Exit(1)
-	}
 
 	// Credential chain assembly.
 	providers := []registry.CredentialProvider{}
@@ -184,6 +183,20 @@ func main() {
 	trivy.CacheDir = cfg.trivyCacheDir
 	trivy.Offline = cfg.trivyOffline
 	trivy.Cooldown = cfg.scanCooldown
+
+	// Ready means scans can actually run: the vulnerability DB is in the
+	// cache. It is fetched at startup, retrying until it succeeds.
+	if err := mgr.AddReadyzCheck("trivy-db", func(*http.Request) error { return trivy.DBReady() }); err != nil {
+		setupLog.Error(err, "add readyz")
+		os.Exit(1)
+	}
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		ensureTrivyDB(ctx, trivy)
+		return nil
+	})); err != nil {
+		setupLog.Error(err, "add trivy db runnable")
+		os.Exit(1)
+	}
 
 	// Alerter.
 	minSev := heimdallv1alpha1.Severity(cfg.minSeverity)
@@ -262,6 +275,29 @@ func main() {
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "manager exited with error")
 		os.Exit(1)
+	}
+}
+
+// ensureTrivyDB fetches the vulnerability DB, retrying with backoff until it
+// succeeds or ctx ends. /readyz stays failing meanwhile.
+func ensureTrivyDB(ctx context.Context, trivy *scanner.TrivyScanner) {
+	log := ctrl.Log.WithName("trivy-db")
+	backoff := 10 * time.Second
+	for {
+		err := trivy.EnsureDB(ctx)
+		if err == nil {
+			log.Info("vulnerability DB ready")
+			return
+		}
+		log.Error(err, "vulnerability DB not ready, retrying", "in", backoff.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 5*time.Minute {
+			backoff *= 2
+		}
 	}
 }
 
