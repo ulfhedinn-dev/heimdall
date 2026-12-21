@@ -202,7 +202,7 @@ jobs:
             --namespace heimdall --create-namespace \
             --set image.repository="$IMAGE" --set image.tag="$VERSION" \
             --set image.pullPolicy=IfNotPresent \
-            --wait --timeout 5m
+            --wait --timeout 10m
           kubectl -n heimdall get pods
       - name: Diagnostics
         if: failure()
