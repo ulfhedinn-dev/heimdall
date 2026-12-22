@@ -133,15 +133,18 @@ func podWithPullSecrets(secrets ...string) *corev1.Pod {
 
 func requireScanned(t *testing.T, sc *registryScanner, inv heimdallv1alpha1.ImageInventory) {
 	t.Helper()
-	if sc.fakeScanner.calls != 1 || inv.Status.ScanResult == heimdallv1alpha1.ScanResultError || inv.Status.LastScannedAt == nil {
-		t.Fatalf("scan did not succeed: calls=%d status=%+v", sc.fakeScanner.calls, inv.Status)
+	if sc.calls != 1 || inv.Status.ScanResult == heimdallv1alpha1.ScanResultError || inv.Status.LastScannedAt == nil {
+		t.Fatalf("scan did not succeed: calls=%d status=%+v", sc.calls, inv.Status)
 	}
 }
 
 func requireScanFailed(t *testing.T, inv heimdallv1alpha1.ImageInventory) {
 	t.Helper()
-	if inv.Status.ScanResult != heimdallv1alpha1.ScanResultError || !strings.Contains(inv.Status.LastError, "401") && !strings.Contains(strings.ToLower(inv.Status.LastError), "unauthorized") {
-		t.Fatalf("expected an authorization failure, status=%+v", inv.Status)
+	if inv.Status.ScanResult != heimdallv1alpha1.ScanResultError {
+		t.Fatalf("expected the scan to fail, status=%+v", inv.Status)
+	}
+	if msg := strings.ToLower(inv.Status.LastError); !strings.Contains(msg, "401") && !strings.Contains(msg, "unauthorized") {
+		t.Fatalf("expected an authorization failure, LastError=%q", inv.Status.LastError)
 	}
 }
 
