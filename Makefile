@@ -54,6 +54,13 @@ manifests: $(CONTROLLER_GEN)
 verify-generated: generate manifests
 	git diff --exit-code -- api chart/heimdall/templates/crds.yaml
 
+# Scan a fixture image from a local registry with the real Trivy library. The
+# only network access is the vulnerability DB download (set TRIVY_CACHE_DIR to
+# reuse a cached DB).
+.PHONY: test-integration
+test-integration:
+	$(GO) test -tags integration -race -count=1 -timeout 15m -run KnownCVE ./internal/scanner
+
 # Run one real Trivy scan through Heimdall's scanner (needs network access).
 .PHONY: smoke
 smoke:
