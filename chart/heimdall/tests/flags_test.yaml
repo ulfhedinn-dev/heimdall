@@ -1,0 +1,111 @@
+# Flag contract: each chart value that maps to an operator flag must render the
+# exact flag name the binary defines (cmd/operator/main.go, parseFlags).
+# hack/check-chart-flags.sh additionally checks every rendered flag against
+# main.go itself, so a flag renamed in the binary fails CI here too.
+suite: operator flag contract
+templates:
+  - templates/deployment.yaml
+# Without the PVC the Deployment is the only document; persistence does not
+# affect the args under test.
+set:
+  trivy.persistence.enabled: false
+tests:
+  - it: renders every always-on flag by name with defaults
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8081
+            - --scan-interval=60m
+            - --scan-concurrency=1
+            - --scan-timeout=10m
+            - --scan-cooldown=30s
+            - --stale-after=720h
+            - --max-stale-after=8760h
+            - --grace-multiplier=2
+            - --stale-scan-interval=168h
+            - --historical-after=2160h
+            - --sla-critical=168h
+            - --sla-high=720h
+            - --gcr-enabled=true
+            - --min-severity=HIGH
+            - --trivy-cache-dir=/var/cache/heimdall/trivy
+            - --false-positive-mode=suggest
+
+  - it: maps the port values to the bind-address flags
+    set:
+      metrics.port: 9090
+      healthProbes.port: 9091
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metrics-bind-address=:9090
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --health-probe-bind-address=:9091
+
+  - it: maps scan and staleness values to their flags
+    set:
+      scan.intervalMinutes: 5
+      scan.concurrency: 3
+      scan.timeoutMinutes: 2
+      scan.cooldownSeconds: 7
+      staleness.staleAfterHours: 1
+      staleness.maxStaleAfterHours: 2
+      staleness.graceMultiplier: 3
+      staleness.staleScanIntervalHours: 4
+      staleness.historicalAfterHours: 5
+      staleness.slaCriticalHours: 6
+      staleness.slaHighHours: 8
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].args", content: --scan-interval=5m}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --scan-concurrency=3}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --scan-timeout=2m}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --scan-cooldown=7s}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --stale-after=1h}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --max-stale-after=2h}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --grace-multiplier=3}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --stale-scan-interval=4h}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --historical-after=5h}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --sla-critical=6h}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --sla-high=8h}
+
+  - it: maps gcr, slack severity, trivy cache and false-positive mode values
+    set:
+      gcr.enabled: false
+      slack.minSeverity: CRITICAL
+      trivy.cacheDir: /cache
+      falsePositives.mode: auto
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].args", content: --gcr-enabled=false}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --min-severity=CRITICAL}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --trivy-cache-dir=/cache}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --false-positive-mode=auto}
+
+  - it: omits the optional flags by default
+    asserts:
+      - notContains: {path: "spec.template.spec.containers[0].args", content: --trivy-offline=true}
+      - notContains: {path: "spec.template.spec.containers[0].args", content: --ecr-enabled=true}
+      - notContains: {path: "spec.template.spec.containers[0].args", content: --leader-elect=true}
+      - notContains: {path: "spec.template.spec.containers[0].args", content: --false-positive-read-secrets=true}
+
+  - it: renders the optional flags when their values are set
+    set:
+      trivy.offline: true
+      ecr.enabled: true
+      ecr.region: eu-west-1
+      leaderElection.enabled: true
+      falsePositives.inspectSecrets: true
+      fallbackPullSecrets: [heimdall/a, heimdall/b]
+      falsePositives.autoRules: [r1, r2]
+      falsePositives.autoNamespaces: [ns1, ns2]
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].args", content: --trivy-offline=true}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --ecr-enabled=true}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --ecr-region=eu-west-1}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --leader-elect=true}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --false-positive-read-secrets=true}
+      - contains: {path: "spec.template.spec.containers[0].args", content: "--fallback-pull-secrets=heimdall/a,heimdall/b"}
+      - contains: {path: "spec.template.spec.containers[0].args", content: "--false-positive-auto-rules=r1,r2"}
+      - contains: {path: "spec.template.spec.containers[0].args", content: "--false-positive-auto-namespaces=ns1,ns2"}
