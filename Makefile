@@ -31,6 +31,7 @@ test:
 .PHONY: build
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w -X main.version=$(IMAGE_TAG)" -o $(BIN_DIR)/heimdall ./cmd/operator
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w -X main.version=$(IMAGE_TAG)" -o $(BIN_DIR)/heimdall-ui ./cmd/ui
 
 .PHONY: docker-build
 docker-build:
