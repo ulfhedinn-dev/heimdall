@@ -19,19 +19,30 @@ type KeyProvider interface {
 	Key(ctx context.Context, kid string) (*rsa.PublicKey, error)
 }
 
-// JWKSCache fetches the Cloudflare Access team keys and caches them. An unknown
-// kid triggers a refetch (keys rotate), at most once per MinRefresh so a flood
-// of forged kids cannot turn the UI into a request amplifier.
+// JWKSCache fetches the Cloudflare Access team keys and caches them.
+//
+//   - Keys are refreshed after TTL, and when an unknown kid shows up (keys
+//     rotate). Every fetch attempt, successful or not, is rate limited to one
+//     per MinRefresh, so a flood of forged kids or an unreachable endpoint
+//     cannot turn the UI into a request amplifier or pile requests up.
+//   - Only one fetch runs at a time and no lock is held during the network
+//     call; a request that cannot be answered from the cache while a fetch is
+//     running fails fast instead of waiting.
+//   - Known keys keep working through an outage, but only for MaxStale after
+//     the last successful fetch; after that verification fails closed.
 type JWKSCache struct {
 	URL        string
 	Client     *http.Client
 	TTL        time.Duration
 	MinRefresh time.Duration
+	MaxStale   time.Duration
 	Now        func() time.Time
 
-	mu        sync.Mutex
-	keys      map[string]*rsa.PublicKey
-	fetchedAt time.Time
+	fetching sync.Mutex // held for the duration of a fetch
+	mu       sync.Mutex // guards the fields below
+	keys     map[string]*rsa.PublicKey
+	fetched  time.Time // last successful fetch
+	attempt  time.Time // last fetch attempt
 }
 
 // NewJWKSCache returns a cache for the team's certs endpoint.
@@ -41,6 +52,7 @@ func NewJWKSCache(teamDomain string) *JWKSCache {
 		Client:     &http.Client{Timeout: 10 * time.Second},
 		TTL:        time.Hour,
 		MinRefresh: time.Minute,
+		MaxStale:   24 * time.Hour,
 	}
 }
 
@@ -51,36 +63,57 @@ func (c *JWKSCache) now() time.Time {
 	return time.Now()
 }
 
-// Key implements KeyProvider.
-func (c *JWKSCache) Key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+var errUnknownKey = errors.New("unknown signing key")
+
+// lookup returns the key if it is cached and not older than MaxStale, and
+// whether the cache is due for a refresh.
+func (c *JWKSCache) lookup(kid string, now time.Time) (key *rsa.PublicKey, refresh bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.now()
-	fresh := c.keys != nil && now.Sub(c.fetchedAt) < c.TTL
-	if k, ok := c.keys[kid]; ok && fresh {
-		return k, nil
+	if c.keys != nil && now.Sub(c.fetched) < c.MaxStale {
+		key = c.keys[kid]
 	}
-	// Unknown kid or expired cache: refetch, rate limited.
-	if c.keys != nil && now.Sub(c.fetchedAt) < c.MinRefresh {
-		if k, ok := c.keys[kid]; ok {
-			return k, nil
+	stale := c.keys == nil || now.Sub(c.fetched) >= c.TTL
+	canTry := c.attempt.IsZero() || now.Sub(c.attempt) >= c.MinRefresh
+	return key, (key == nil || stale) && canTry
+}
+
+// Key implements KeyProvider.
+func (c *JWKSCache) Key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	key, refresh := c.lookup(kid, c.now())
+	if !refresh {
+		if key == nil {
+			return nil, errUnknownKey
 		}
-		return nil, errors.New("unknown signing key")
+		return key, nil
 	}
+	if !c.fetching.TryLock() {
+		// Another request is already fetching: use what we have.
+		if key == nil {
+			return nil, errUnknownKey
+		}
+		return key, nil
+	}
+	defer c.fetching.Unlock()
+
+	now := c.now()
+	c.mu.Lock()
+	c.attempt = now
+	c.mu.Unlock()
 	keys, err := c.fetch(ctx)
 	if err != nil {
-		// Keep serving known keys through a transient outage; verification of
-		// an unknown kid still fails closed.
-		if k, ok := c.keys[kid]; ok {
-			return k, nil
+		if key != nil {
+			return key, nil // within MaxStale: keep serving the known key
 		}
 		return nil, fmt.Errorf("fetch signing keys: %w", err)
 	}
-	c.keys, c.fetchedAt = keys, now
+	c.mu.Lock()
+	c.keys, c.fetched = keys, now
+	c.mu.Unlock()
 	if k, ok := keys[kid]; ok {
 		return k, nil
 	}
-	return nil, errors.New("unknown signing key")
+	return nil, errUnknownKey
 }
 
 type jwk struct {

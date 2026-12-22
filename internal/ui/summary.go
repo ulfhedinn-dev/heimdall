@@ -60,13 +60,21 @@ type LeftToAct struct {
 // they are joined by image digest and superseded reports are ignored.
 func Summarize(now time.Time, invs []heimdallv1alpha1.ImageInventory, reports []heimdallv1alpha1.VulnerabilityReport) Summary {
 	s := Summary{GeneratedAt: now.UTC()}
-	unknownByDigest := map[string]int{}
+	// One report per digest is expected. If there are several, use the most
+	// recently generated (name breaks ties) so the result is deterministic.
+	latest := map[string]*heimdallv1alpha1.VulnerabilityReport{}
 	for i := range reports {
 		r := &reports[i]
 		if r.Spec.SupersededBy != "" {
 			continue
 		}
-		unknownByDigest[r.Spec.ImageDigest] = r.Status.Summary.Unknown
+		if cur, ok := latest[r.Spec.ImageDigest]; !ok || newerReport(r, cur) {
+			latest[r.Spec.ImageDigest] = r
+		}
+	}
+	unknownByDigest := map[string]int{}
+	for d, r := range latest {
+		unknownByDigest[d] = r.Status.Summary.Unknown
 	}
 	for i := range invs {
 		st := &invs[i].Status
@@ -94,6 +102,20 @@ func Summarize(now time.Time, invs []heimdallv1alpha1.ImageInventory, reports []
 	l := &s.LeftToAct
 	l.Total = l.Critical + l.High + l.Medium + l.Low + l.Unknown
 	return s
+}
+
+func newerReport(a, b *heimdallv1alpha1.VulnerabilityReport) bool {
+	ta, tb := time.Time{}, time.Time{}
+	if a.Status.GeneratedAt != nil {
+		ta = a.Status.GeneratedAt.Time
+	}
+	if b.Status.GeneratedAt != nil {
+		tb = b.Status.GeneratedAt.Time
+	}
+	if !ta.Equal(tb) {
+		return ta.After(tb)
+	}
+	return a.Name > b.Name
 }
 
 // counts reports whether an inventory record belongs in the totals: it has a

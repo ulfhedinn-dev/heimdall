@@ -138,3 +138,16 @@ func TestSummaryEndpointBehindAuth(t *testing.T) {
 		t.Errorf("unsynced = %d, want 503", w.Code)
 	}
 }
+
+func TestSummaryDuplicateReportsAreDeterministic(t *testing.T) {
+	older := report("z-older", digest("a"), 50, "")
+	older.Status.GeneratedAt = &metav1.Time{Time: testNow.Add(-time.Hour)}
+	newer := report("a-newer", digest("a"), 2, "")
+	newer.Status.GeneratedAt = &metav1.Time{Time: testNow}
+	invs := []heimdallv1alpha1.ImageInventory{*inv("a", digest("a"), heimdallv1alpha1.StateActive, 0, 0, 0, 0, 0, 0)}
+	for _, reps := range [][]heimdallv1alpha1.VulnerabilityReport{{*older, *newer}, {*newer, *older}} {
+		if got := Summarize(testNow, invs, reps).LeftToAct.Unknown; got != 2 {
+			t.Fatalf("unknown = %d, want 2 (newest report)", got)
+		}
+	}
+}

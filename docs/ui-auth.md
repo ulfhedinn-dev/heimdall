@@ -6,7 +6,10 @@ except `GET /healthz` must carry a valid Cloudflare Access JWT in the
 
 ## What the UI verifies
 - RS256 signature against the team's keys (`<team domain>/cdn-cgi/access/certs`,
-  cached for 1h; an unknown `kid` refetches at most once a minute).
+  cached for 1h; an unknown `kid` refetches. Fetch attempts, successful or not,
+  happen at most once a minute, so a rotated key can be rejected for up to a
+  minute. If the endpoint is down, known keys keep working for at most 24h
+  after the last successful fetch, then verification fails closed).
   Unsigned tokens, other algorithms (including HS256 key confusion) and unknown
   keys are rejected.
 - `iss` equals the team domain, `aud` contains a configured application AUD tag,
@@ -40,3 +43,8 @@ ingress to the tunnel connector.
 GitHub login and org name are not in the JWT. If an audit record needs the
 login, fetch `<team domain>/cdn-cgi/access/get-identity` with the user's
 `CF_Authorization` cookie (stage 4).
+
+## Deploy-time check
+After wiring the Access policy, confirm with a GitHub account that is *not* in
+`ulfhedinn-dev` that login is refused by Cloudflare, and that a request sent
+straight to the Service (bypassing the tunnel) without a token gets `401`.

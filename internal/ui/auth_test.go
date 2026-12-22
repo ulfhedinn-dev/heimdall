@@ -55,7 +55,7 @@ func newFixture(t *testing.T) *fixture {
 		_, _ = w.Write(jwksJSON(f.kid, &f.key.PublicKey))
 	}))
 	t.Cleanup(f.jwks.Close)
-	cache := &JWKSCache{URL: f.jwks.URL, Client: f.jwks.Client(), TTL: time.Hour, MinRefresh: time.Minute, Now: func() time.Time { return testNow }}
+	cache := &JWKSCache{URL: f.jwks.URL, Client: f.jwks.Client(), TTL: time.Hour, MinRefresh: time.Minute, MaxStale: 24 * time.Hour, Now: func() time.Time { return testNow }}
 	f.v = &Verifier{Issuer: testIssuer, Audiences: []string{testAudience}, Keys: cache, Leeway: 5 * time.Second, Now: func() time.Time { return testNow }}
 	return f
 }
@@ -100,7 +100,7 @@ func TestVerify(t *testing.T) {
 		return s
 	}
 	// Algorithm confusion: HS256 keyed with the (public) RSA modulus bytes.
-	hs := sign(t, jwt.SigningMethodHS256, f.key.PublicKey.N.Bytes(), f.kid, f.claims())
+	hs := sign(t, jwt.SigningMethodHS256, f.key.N.Bytes(), f.kid, f.claims())
 
 	tests := []struct {
 		name    string
@@ -214,7 +214,7 @@ func TestMiddleware(t *testing.T) {
 func TestJWKSCacheRefreshIsRateLimited(t *testing.T) {
 	f := newFixture(t)
 	now := testNow
-	cache := &JWKSCache{URL: f.jwks.URL, Client: f.jwks.Client(), TTL: time.Hour, MinRefresh: time.Minute, Now: func() time.Time { return now }}
+	cache := &JWKSCache{URL: f.jwks.URL, Client: f.jwks.Client(), TTL: time.Hour, MinRefresh: time.Minute, MaxStale: 24 * time.Hour, Now: func() time.Time { return now }}
 	if _, err := cache.Key(t.Context(), f.kid); err != nil {
 		t.Fatal(err)
 	}
@@ -241,8 +241,62 @@ func TestJWKSCacheRefreshIsRateLimited(t *testing.T) {
 func TestJWKSCacheFailsClosedWhenEndpointDown(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "boom", 500) }))
 	defer srv.Close()
-	cache := &JWKSCache{URL: srv.URL, Client: srv.Client(), TTL: time.Hour, MinRefresh: time.Minute}
+	cache := &JWKSCache{URL: srv.URL, Client: srv.Client(), TTL: time.Hour, MinRefresh: time.Minute, MaxStale: 24 * time.Hour}
 	if _, err := cache.Key(t.Context(), "any"); err == nil {
 		t.Fatal("expected error with no keys available")
+	}
+}
+
+func TestJWKSCacheOutage(t *testing.T) {
+	f := newFixture(t)
+	var down atomic.Bool
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if down.Load() {
+			http.Error(w, "boom", 500)
+			return
+		}
+		_, _ = w.Write(jwksJSON(f.kid, &f.key.PublicKey))
+	}))
+	defer srv.Close()
+	now := testNow
+	cache := &JWKSCache{URL: srv.URL, Client: srv.Client(), TTL: time.Hour, MinRefresh: time.Minute, MaxStale: 24 * time.Hour, Now: func() time.Time { return now }}
+	if _, err := cache.Key(t.Context(), f.kid); err != nil {
+		t.Fatal(err)
+	}
+	down.Store(true)
+
+	// Past TTL with the endpoint down: the known key still works, and failed
+	// attempts are rate limited to one per MinRefresh.
+	now = now.Add(2 * time.Hour)
+	before := hits.Load()
+	for range 50 {
+		if _, err := cache.Key(t.Context(), f.kid); err != nil {
+			t.Fatalf("known key within MaxStale rejected: %v", err)
+		}
+	}
+	if got := hits.Load() - before; got != 1 {
+		t.Fatalf("fetch attempts during outage = %d, want 1", got)
+	}
+	// Forged kids fail fast without hammering the endpoint.
+	for range 50 {
+		if _, err := cache.Key(t.Context(), "forged"); err == nil {
+			t.Fatal("forged kid accepted")
+		}
+	}
+	if got := hits.Load() - before; got != 1 {
+		t.Fatalf("fetch attempts after forged kids = %d, want 1", got)
+	}
+	// Beyond MaxStale the stale key is no longer trusted.
+	now = now.Add(25 * time.Hour)
+	if _, err := cache.Key(t.Context(), f.kid); err == nil {
+		t.Fatal("key older than MaxStale still trusted during outage")
+	}
+	// Recovery.
+	down.Store(false)
+	now = now.Add(2 * time.Minute)
+	if _, err := cache.Key(t.Context(), f.kid); err != nil {
+		t.Fatalf("no recovery after outage: %v", err)
 	}
 }
