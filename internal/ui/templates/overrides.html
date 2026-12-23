@@ -1,0 +1,7 @@
+{{define "content"}}
+<p class="note">Operator decisions override Heimdall's rule verdicts until they expire. Expired decisions no longer apply. Decisions take effect at the image's next scan.</p>
+<table><thead><tr><th>Created</th><th>Actor</th><th>Decision</th><th>Vulnerability</th><th>Package</th><th>Image</th><th>Justification</th><th>Reason</th><th>Expires</th></tr></thead><tbody>
+{{range .Rows}}<tr><td>{{ts .CreationTimestamp.Time}}</td><td>{{.Spec.Actor}}</td><td>{{.Spec.Decision}}</td><td>{{.Spec.VulnID}}</td><td>{{or .Spec.PackageName "(all)"}}</td>
+<td><a href="/images/{{.Spec.ImageDigest}}">{{.Spec.ImageDigest}}</a></td><td>{{.Spec.Justification}}</td><td>{{.Spec.Reason}}</td>
+<td>{{if .Spec.ExpiresAt}}{{ts .Spec.ExpiresAt}} {{if .Expired}}<b>expired</b>{{else}}(in {{.Left}}){{end}}{{else}}never{{end}}</td></tr>
+{{else}}<tr><td colspan="9">No decisions.</td></tr>{{end}}</tbody></table>{{end}}

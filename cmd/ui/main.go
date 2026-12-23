@@ -1,6 +1,7 @@
 // heimdall-ui serves the Heimdall operator UI. It authenticates every request
 // (except /healthz) by verifying the Cloudflare Access JWT itself, and reads
-// ImageInventory and VulnerabilityReport through an informer cache.
+// ImageInventory, VulnerabilityReport and VerdictOverride through an informer cache;
+// its only write is creating VerdictOverrides.
 package main
 
 import (
@@ -16,9 +17,13 @@ import (
 	"time"
 
 	"go.uber.org/zap/zapcore"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,6 +72,7 @@ func main() {
 		ByObject: map[client.Object]cache.ByObject{
 			&heimdallv1alpha1.ImageInventory{}:      {},
 			&heimdallv1alpha1.VulnerabilityReport{}: {},
+			&heimdallv1alpha1.VerdictOverride{}:     {},
 		},
 		DefaultTransform: cache.TransformStripManagedFields(),
 	})
@@ -84,7 +90,26 @@ func main() {
 
 	var synced atomic.Bool
 	go func() { synced.Store(c.WaitForCacheSync(ctx)) }()
-	srv := &ui.Server{Reader: c, Ready: synced.Load}
+	// Writes go through an uncached client that is only ever used to create
+	// VerdictOverrides; RBAC grants nothing else. Events record the audit trail.
+	writer, err := client.New(restCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		log.Error(err, "write client")
+		os.Exit(1)
+	}
+	cs, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		log.Error(err, "clientset")
+		os.Exit(1)
+	}
+	bc := record.NewBroadcaster()
+	bc.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: cs.CoreV1().Events("")})
+	defer bc.Shutdown()
+	srv := &ui.Server{Reader: c, Ready: synced.Load, Actions: &ui.Actions{
+		Writer:   writer,
+		Recorder: bc.NewRecorder(scheme, corev1.EventSource{Component: "heimdall-ui"}),
+		CSRF:     ui.NewCSRF(),
+	}}
 	verifier := &ui.Verifier{Issuer: issuer, Audiences: auds, Keys: ui.NewJWKSCache(issuer), Leeway: 30 * time.Second}
 	handler := ui.Middleware(verifier, func(r *http.Request, err error) {
 		log.Info("rejected request", "path", r.URL.Path, "reason", err.Error())
@@ -106,9 +131,11 @@ func main() {
 		_ = hs.Shutdown(sctx)
 	}()
 	log.Info("starting", "addr", *addr, "version", version, "issuer", issuer, "audiences", len(auds))
-	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = hs.ListenAndServe()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error(err, "server")
-		os.Exit(1)
+		bc.Shutdown()
+		os.Exit(1) //nolint:gocritic // Shutdown is called explicitly above
 	}
 }
 

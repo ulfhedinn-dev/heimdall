@@ -34,6 +34,10 @@ var funcs = template.FuncMap{
 				return "-"
 			}
 			t = *x
+		case time.Time:
+			t = x
+		case metav1.Time:
+			t = x.Time
 		case *metav1.Time:
 			if x == nil {
 				return "-"
@@ -46,7 +50,7 @@ var funcs = template.FuncMap{
 
 var pages = func() map[string]*template.Template {
 	m := map[string]*template.Template{}
-	for _, p := range []string{"overview", "vulns", "verdicts", "image"} {
+	for _, p := range []string{"overview", "vulns", "verdicts", "image", "override", "overrides"} {
 		m[p] = template.Must(template.New(p).Funcs(funcs).ParseFS(templateFS, "templates/base.html", "templates/"+p+".html"))
 	}
 	return m

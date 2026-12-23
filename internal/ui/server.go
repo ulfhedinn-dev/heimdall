@@ -15,6 +15,8 @@ type Server struct {
 	// Ready reports whether the cache has synced; API routes return 503 until then.
 	Ready func() bool
 	Now   func() time.Time
+	// Actions enables the write routes. Nil means the UI is read-only.
+	Actions *Actions
 }
 
 // Routes returns the unauthenticated route table. Wrap it with Middleware.
@@ -29,6 +31,11 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /vulnerabilities", s.vulns)
 	mux.HandleFunc("GET /verdicts", s.verdicts)
 	mux.HandleFunc("GET /images/{digest}", s.image)
+	mux.HandleFunc("GET /overrides", s.overrides)
+	if s.Actions != nil {
+		mux.HandleFunc("GET /override", s.formPage)
+		mux.HandleFunc("POST /override", s.submit)
+	}
 	mux.HandleFunc("GET /static/app.css", staticCSS)
 	return secureHeaders(mux)
 }
