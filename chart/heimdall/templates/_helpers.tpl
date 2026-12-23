@@ -44,3 +44,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Operator UI: names and labels. The name label differs from the operator's so the operator's metrics Service never selects UI pods. */}}
+{{- define "heimdall.ui.fullname" -}}
+{{- printf "%s-ui" (include "heimdall.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "heimdall.ui.selectorLabels" -}}
+app.kubernetes.io/name: {{ printf "%s-ui" (include "heimdall.name" .) | trunc 63 | trimSuffix "-" }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: ui
+{{- end -}}
+
+{{- define "heimdall.ui.labels" -}}
+helm.sh/chart: {{ include "heimdall.chart" . }}
+{{ include "heimdall.ui.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end -}}

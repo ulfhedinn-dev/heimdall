@@ -1,0 +1,158 @@
+# Contract for the optional operator UI (ULF-966): off by default, safe when on.
+suite: operator UI wiring
+templates:
+  - templates/ui-deployment.yaml
+  - templates/ui-rbac.yaml
+  - templates/ui-networkpolicy.yaml
+  - templates/service.yaml
+tests:
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/ui-deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/ui-rbac.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/ui-networkpolicy.yaml
+
+  - it: refuses to render without the Access team domain
+    set:
+      ui.enabled: true
+      ui.access.audience: aud
+    template: templates/ui-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: ui.access.teamDomain is required when ui.enabled=true
+
+  - it: refuses to render without the Access audience
+    set:
+      ui.enabled: true
+      ui.access.teamDomain: https://t.cloudflareaccess.com
+    template: templates/ui-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: ui.access.audience is required when ui.enabled=true
+
+  - it: runs the UI binary with the Access flags and a small memory budget
+    set:
+      ui.enabled: true
+      ui.access.teamDomain: https://t.cloudflareaccess.com
+      ui.access.audience: abc123
+    template: templates/ui-deployment.yaml
+    documentIndex: 0
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: spec.template.spec.containers[0].command
+          value: [/heimdall-ui]
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --bind-address=:8090
+            - --access-team-domain=https://t.cloudflareaccess.com
+            - --access-audience=abc123
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 256Mi
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.memory
+          value: 64Mi
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: RELEASE-NAME-heimdall-ui
+
+  - it: exposes a ClusterIP Service only, selecting only UI pods
+    set:
+      ui.enabled: true
+      ui.access.teamDomain: https://t.cloudflareaccess.com
+      ui.access.audience: abc123
+    template: templates/ui-deployment.yaml
+    documentIndex: 1
+    asserts:
+      - isKind:
+          of: Service
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.selector["app.kubernetes.io/name"]
+          value: heimdall-ui
+
+  - it: grants read on inventory/reports, create-only on verdictoverrides, Events, no Secrets
+    set:
+      ui.enabled: true
+      ui.access.teamDomain: https://t.cloudflareaccess.com
+      ui.access.audience: abc123
+    template: templates/ui-rbac.yaml
+    documentIndex: 1
+    asserts:
+      - isKind:
+          of: ClusterRole
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [heimdall.ulfhedinn.dev]
+              resources: [imageinventories, vulnerabilityreports]
+              verbs: [get, list, watch]
+            - apiGroups: [heimdall.ulfhedinn.dev]
+              resources: [verdictoverrides]
+              verbs: [get, list, watch, create]
+            - apiGroups: [""]
+              resources: [events]
+              verbs: [create, patch]
+
+  - it: binds the role to the UI's own ServiceAccount, not the operator's
+    set:
+      ui.enabled: true
+      ui.access.teamDomain: https://t.cloudflareaccess.com
+      ui.access.audience: abc123
+    template: templates/ui-rbac.yaml
+    documentIndex: 2
+    asserts:
+      - isKind:
+          of: ClusterRoleBinding
+      - equal:
+          path: subjects[0].name
+          value: RELEASE-NAME-heimdall-ui
+
+  - it: allows ingress only from the Cloudflare tunnel connector
+    set:
+      ui.enabled: true
+      ui.access.teamDomain: https://t.cloudflareaccess.com
+      ui.access.audience: abc123
+    template: templates/ui-networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress]
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: cloudflared
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: cloudflared
+              ports:
+                - port: http
+                  protocol: TCP
+
+  - it: the operator's metrics Service does not select UI pods
+    set:
+      ui.enabled: true
+      ui.access.teamDomain: https://t.cloudflareaccess.com
+      ui.access.audience: abc123
+    template: templates/service.yaml
+    asserts:
+      - equal:
+          path: spec.selector["app.kubernetes.io/name"]
+          value: heimdall
