@@ -88,6 +88,15 @@ func (c *JWKSCache) lookup(kid string, now time.Time) (key *rsa.PublicKey, refre
 func (c *JWKSCache) acquire(ctx context.Context, block bool) (release func(), ok bool, err error) {
 	c.mu.Lock()
 	if c.inflight == nil {
+		// Re-check the rate limit under the same lock that claims the slot,
+		// and record the attempt here, so two callers cannot both fetch
+		// inside MinRefresh.
+		now := c.now()
+		if !c.attempt.IsZero() && now.Sub(c.attempt) < c.MinRefresh {
+			c.mu.Unlock()
+			return nil, false, nil
+		}
+		c.attempt = now
 		ch := make(chan struct{})
 		c.inflight = ch
 		c.mu.Unlock()
@@ -155,9 +164,6 @@ func (c *JWKSCache) Key(ctx context.Context, kid string) (*rsa.PublicKey, error)
 // refresh performs the fetch. The caller holds the fetch slot.
 func (c *JWKSCache) refresh(ctx context.Context, kid string, known *rsa.PublicKey) (*rsa.PublicKey, error) {
 	now := c.now()
-	c.mu.Lock()
-	c.attempt = now
-	c.mu.Unlock()
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	keys, err := c.fetch(fctx)
