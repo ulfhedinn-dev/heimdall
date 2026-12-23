@@ -26,8 +26,12 @@ type KeyProvider interface {
 //     per MinRefresh, so a flood of forged kids or an unreachable endpoint
 //     cannot turn the UI into a request amplifier or pile requests up.
 //   - Only one fetch runs at a time and no lock is held during the network
-//     call; a request that cannot be answered from the cache while a fetch is
-//     running fails fast instead of waiting.
+//     call. A request whose key is already cached never waits. A request
+//     without a usable key (cold cache, rotated kid) waits for the in-flight
+//     fetch (bounded by its own context and the client timeout) and then
+//     re-checks the cache, so a burst after a restart is not rejected.
+//   - The fetch is detached from the caller's context: a client that
+//     disconnects cannot burn the attempt for everyone else.
 //   - Known keys keep working through an outage, but only for MaxStale after
 //     the last successful fetch; after that verification fails closed.
 type JWKSCache struct {
@@ -38,8 +42,8 @@ type JWKSCache struct {
 	MaxStale   time.Duration
 	Now        func() time.Time
 
-	fetching sync.Mutex // held for the duration of a fetch
-	mu       sync.Mutex // guards the fields below
+	mu       sync.Mutex    // guards the fields below
+	inflight chan struct{} // non-nil while a fetch runs; closed when it ends
 	keys     map[string]*rsa.PublicKey
 	fetched  time.Time // last successful fetch
 	attempt  time.Time // last fetch attempt
@@ -78,32 +82,88 @@ func (c *JWKSCache) lookup(kid string, now time.Time) (key *rsa.PublicKey, refre
 	return key, (key == nil || stale) && canTry
 }
 
+// acquire claims the single fetch slot. If another fetch is running it either
+// returns false at once (block=false) or waits for it to end and returns
+// false so the caller re-checks the cache (block=true).
+func (c *JWKSCache) acquire(ctx context.Context, block bool) (release func(), ok bool, err error) {
+	c.mu.Lock()
+	if c.inflight == nil {
+		ch := make(chan struct{})
+		c.inflight = ch
+		c.mu.Unlock()
+		return func() {
+			c.mu.Lock()
+			c.inflight = nil
+			c.mu.Unlock()
+			close(ch)
+		}, true, nil
+	}
+	ch := c.inflight
+	c.mu.Unlock()
+	if !block {
+		return nil, false, nil
+	}
+	select {
+	case <-ch:
+		return nil, false, nil
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+}
+
+func (c *JWKSCache) running() chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inflight
+}
+
 // Key implements KeyProvider.
 func (c *JWKSCache) Key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	key, refresh := c.lookup(kid, c.now())
-	if !refresh {
-		if key == nil {
+	for {
+		key, refresh := c.lookup(kid, c.now())
+		if !refresh {
+			if key != nil {
+				return key, nil
+			}
+			// No key and no new fetch allowed. If one is running, its result
+			// may contain the key, so wait for it.
+			if ch := c.running(); ch != nil {
+				select {
+				case <-ch:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
 			return nil, errUnknownKey
 		}
-		return key, nil
-	}
-	if !c.fetching.TryLock() {
-		// Another request is already fetching: use what we have.
-		if key == nil {
-			return nil, errUnknownKey
+		release, ok, err := c.acquire(ctx, key == nil)
+		if err != nil {
+			return nil, err
 		}
-		return key, nil
+		if !ok {
+			if key != nil {
+				return key, nil // a refresh is running; the known key is fine
+			}
+			continue // a fetch just ended: re-check the cache
+		}
+		defer release()
+		return c.refresh(ctx, kid, key)
 	}
-	defer c.fetching.Unlock()
+}
 
+// refresh performs the fetch. The caller holds the fetch slot.
+func (c *JWKSCache) refresh(ctx context.Context, kid string, known *rsa.PublicKey) (*rsa.PublicKey, error) {
 	now := c.now()
 	c.mu.Lock()
 	c.attempt = now
 	c.mu.Unlock()
-	keys, err := c.fetch(ctx)
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	keys, err := c.fetch(fctx)
 	if err != nil {
-		if key != nil {
-			return key, nil // within MaxStale: keep serving the known key
+		if known != nil {
+			return known, nil // within MaxStale: keep serving the known key
 		}
 		return nil, fmt.Errorf("fetch signing keys: %w", err)
 	}

@@ -1,12 +1,14 @@
 package ui
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -298,5 +300,54 @@ func TestJWKSCacheOutage(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	if _, err := cache.Key(t.Context(), f.kid); err != nil {
 		t.Fatalf("no recovery after outage: %v", err)
+	}
+}
+
+func TestJWKSCacheColdBurstAllSucceed(t *testing.T) {
+	f := newFixture(t)
+	release := make(chan struct{})
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		<-release // hold the first fetch open so the burst piles up behind it
+		_, _ = w.Write(jwksJSON(f.kid, &f.key.PublicKey))
+	}))
+	defer srv.Close()
+	cache := &JWKSCache{URL: srv.URL, Client: srv.Client(), TTL: time.Hour, MinRefresh: time.Minute, MaxStale: 24 * time.Hour}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := cache.Key(t.Context(), f.kid)
+			errs <- err
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("valid request rejected during cold start: %v", err)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("fetches = %d, want 1", hits.Load())
+	}
+}
+
+func TestJWKSCacheClientDisconnectDoesNotBurnFetch(t *testing.T) {
+	f := newFixture(t)
+	cache := &JWKSCache{URL: f.jwks.URL, Client: f.jwks.Client(), TTL: time.Hour, MinRefresh: time.Minute, MaxStale: 24 * time.Hour}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // caller already gone
+	if _, err := cache.Key(ctx, f.kid); err != nil {
+		t.Fatalf("fetch should be detached from the caller context: %v", err)
+	}
+	if _, err := cache.Key(t.Context(), f.kid); err != nil {
+		t.Fatal(err)
 	}
 }
