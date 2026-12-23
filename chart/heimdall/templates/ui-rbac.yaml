@@ -18,10 +18,14 @@ rules:
   - apiGroups: ["heimdall.ulfhedinn.dev"]
     resources: [imageinventories, vulnerabilityreports]
     verbs: [get, list, watch]
-  # Operator decisions made in the UI.
+  # Operator decisions made in the UI are created, never edited or deleted.
   - apiGroups: ["heimdall.ulfhedinn.dev"]
     resources: [verdictoverrides]
-    verbs: [get, list, watch, create, update, patch]
+    verbs: [get, list, watch, create]
+  # Audit Event recorded for each verdict override.
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

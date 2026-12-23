@@ -57,4 +57,4 @@ Service is ClusterIP; point the Cloudflare tunnel at
 pods matching `ui.networkPolicy.connector` (default: label
 `app.kubernetes.io/name=cloudflared` in namespace `cloudflared`); adjust to
 your connector. The UI's ServiceAccount can read ImageInventory and
-VulnerabilityReport, write VerdictOverride, and cannot read Secrets.
+VulnerabilityReport, create VerdictOverride (and Events), and cannot read Secrets.

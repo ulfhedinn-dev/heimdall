@@ -57,10 +57,10 @@ tests:
             - --access-audience=abc123
       - equal:
           path: spec.template.spec.containers[0].resources.limits.memory
-          value: 128Mi
+          value: 256Mi
       - equal:
           path: spec.template.spec.containers[0].resources.requests.memory
-          value: 32Mi
+          value: 64Mi
       - equal:
           path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true
@@ -85,7 +85,7 @@ tests:
           path: spec.selector["app.kubernetes.io/name"]
           value: heimdall-ui
 
-  - it: grants read on inventory/reports, writes only on verdictoverrides, no Secrets
+  - it: grants read on inventory/reports, create-only on verdictoverrides, Events, no Secrets
     set:
       ui.enabled: true
       ui.access.teamDomain: https://t.cloudflareaccess.com
@@ -103,7 +103,10 @@ tests:
               verbs: [get, list, watch]
             - apiGroups: [heimdall.ulfhedinn.dev]
               resources: [verdictoverrides]
-              verbs: [get, list, watch, create, update, patch]
+              verbs: [get, list, watch, create]
+            - apiGroups: [""]
+              resources: [events]
+              verbs: [create, patch]
 
   - it: binds the role to the UI's own ServiceAccount, not the operator's
     set:

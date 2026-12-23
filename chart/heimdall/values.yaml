@@ -186,10 +186,10 @@ ui:
   resources:
     requests:
       cpu: 10m
-      memory: 32Mi
+      memory: 64Mi
     limits:
       cpu: 200m
-      memory: 128Mi
+      memory: 256Mi
   # Ingress to the UI pod is denied except from the Cloudflare tunnel
   # connector (cloudflared) pods selected here. Requires a CNI that enforces
   # NetworkPolicy. Egress is not restricted (the UI needs the API server and
