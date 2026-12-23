@@ -1,0 +1,15 @@
+{{define "content"}}
+<p class="note">Image {{.Image}}. Decision <b>{{.F.Decision}}</b> applies to {{len .Rows}} finding(s) of <b>{{.F.Vuln}}</b> in package <b>{{.F.Package}}</b> on this image only. It is recorded as {{.Actor}}.</p>
+{{if .Error}}<p class="err">{{.Error}}</p>{{end}}
+{{template "rows" .Rows}}
+<form method="post" action="/override">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="digest" value="{{.F.Digest}}"><input type="hidden" name="vuln" value="{{.F.Vuln}}">
+<input type="hidden" name="package" value="{{.F.Package}}"><input type="hidden" name="decision" value="{{.F.Decision}}">
+{{if .NeedsJustification}}<p><label>OpenVEX justification <select name="justification" required>{{range .Justifications}}<option value="{{.}}"{{if eq . $.F.Justification}} selected{{end}}>{{.}}</option>{{end}}</select></label></p>{{end}}
+<p><label>Reason<br><textarea name="reason" rows="4" cols="70" maxlength="1024" required>{{.F.Reason}}</textarea></label></p>
+<p><label>Expires in {{if .NeedsExpiry}}(days, 1 to {{.MaxDays}}, required){{else}}(days, 0 to {{.MaxDays}}, 0 = never){{end}}
+<input type="number" name="expiresInDays" min="{{if .NeedsExpiry}}1{{else}}0{{end}}" max="{{.MaxDays}}" value="{{if .F.ExpiresInDays}}{{.F.ExpiresInDays}}{{else if .NeedsExpiry}}30{{else}}0{{end}}" required></label></p>
+<p class="note">After expiry Heimdall's own verdict stands again. The decision takes effect at the image's next scan.</p>
+<button type="submit">Record decision</button> <a href="/images/{{.F.Digest}}">Cancel</a>
+</form>{{end}}

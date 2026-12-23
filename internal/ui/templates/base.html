@@ -1,7 +1,7 @@
 {{define "base"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{.Title}} - Heimdall</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><header><a href="/">Overview</a><a href="/vulnerabilities">Open vulnerabilities</a><a href="/verdicts">Verdicts</a></header>
+<body><header><a href="/">Overview</a><a href="/vulnerabilities">Open vulnerabilities</a><a href="/verdicts">Verdicts</a><a href="/overrides">Decisions</a></header>
 <main><h1>{{.Title}}</h1>{{template "content" .}}</main></body></html>{{end}}
 {{define "rows"}}<table><thead><tr><th>Severity</th><th>Vulnerability</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>First seen</th><th>Image</th><th>Verdict</th></tr></thead><tbody>
 {{range .}}<tr><td class="sev-{{.Severity}}">{{.Severity}}</td>
@@ -10,5 +10,6 @@
 <td><a href="/images/{{.Digest}}">{{.ImageRef}}</a><div class="note">{{.State}}{{if .SLABreached}}, SLA breached{{end}}</div></td>
 <td><span class="v-{{.Verdict}}">{{.Verdict}}</span>{{with .Rule}}<div class="note">{{.}}</div>{{end}}
 {{if .Justif}}<div class="note">{{.Justif}}</div>{{end}}
-{{if .Evidence}}<ul class="ev">{{range .Evidence}}<li>{{.}}</li>{{end}}</ul>{{end}}</td></tr>
+{{if .Evidence}}<ul class="ev">{{range .Evidence}}<li>{{.}}</li>{{end}}</ul>{{end}}
+{{$r := .}}{{range .Offers}}<div><a href="{{$r.OverrideURL .}}">{{.}}</a></div>{{end}}</td></tr>
 {{else}}<tr><td colspan="8">No findings.</td></tr>{{end}}</tbody></table>{{end}}
