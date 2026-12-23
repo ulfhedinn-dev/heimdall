@@ -342,7 +342,7 @@ func (s *Server) overrides(w http.ResponseWriter, r *http.Request) {
 			}
 			return -1
 		}
-		return b.CreationTimestamp.Time.Compare(a.CreationTimestamp.Time)
+		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
 	})
 	if len(rows) > rowLimit {
 		rows = rows[:rowLimit]

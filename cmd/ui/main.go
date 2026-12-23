@@ -131,9 +131,11 @@ func main() {
 		_ = hs.Shutdown(sctx)
 	}()
 	log.Info("starting", "addr", *addr, "version", version, "issuer", issuer, "audiences", len(auds))
-	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = hs.ListenAndServe()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error(err, "server")
-		os.Exit(1)
+		bc.Shutdown()
+		os.Exit(1) //nolint:gocritic // Shutdown is called explicitly above
 	}
 }
 
