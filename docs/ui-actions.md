@@ -23,7 +23,7 @@ The only write the UI performs is **creating a `VerdictOverride`**. It never upd
 - A Kubernetes Event `VerdictOverrideCreated` on the override, and a structured log line. Rejected CSRF/origin attempts are logged with the actor.
 
 ## When it takes effect
-The operator applies overrides while scanning, so a decision takes effect at the image's next scan (default within the scan interval, 1h). An immediate rescan was not added: it would need write access to `ImageInventory` (or an operator-side watch), which this stage deliberately avoids to keep the UI's RBAC to `verdictoverrides` only.
+The operator applies overrides while scanning, so a decision takes effect at the image's next scan: within the scan interval (1h) for images in use, up to 7 days (`StaleScanInterval`) for images no longer running. Expiry has the same lag: a retired finding stays retired until the next scan. An immediate rescan was not added: it would need write access to `ImageInventory` (or an operator-side watch), which this stage deliberately avoids to keep the UI's RBAC to `verdictoverrides` only.
 
 ## RBAC the UI ServiceAccount needs (chart stage)
 ```yaml
@@ -38,3 +38,8 @@ The operator applies overrides while scanning, so a decision takes effect at the
   verbs: [create, patch]     # audit Event
 ```
 No Secrets access. `VerdictOverride` is cluster-scoped, so Events land in the `default` namespace.
+
+## Deployment notes (chart stage)
+- Run the UI with `replicas: 1` (or source the CSRF key from a Secret): the key is per process, so with several replicas a POST can hit a replica that did not issue the token and gets a 403.
+- The same-origin check compares `Origin`/`Referer` host with `Host`. Make sure the tunnel/ingress passes the public hostname as `Host`; otherwise every POST is refused (fails closed).
+- Known controller limit: two overrides for one finding created in the same second are tied by `creationTimestamp`; follow-up to make Reject win.
