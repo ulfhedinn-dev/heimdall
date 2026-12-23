@@ -25,6 +25,11 @@ func (s *Server) Routes() http.Handler {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /api/v1/summary", s.summary)
+	mux.HandleFunc("GET /{$}", s.overview)
+	mux.HandleFunc("GET /vulnerabilities", s.vulns)
+	mux.HandleFunc("GET /verdicts", s.verdicts)
+	mux.HandleFunc("GET /images/{digest}", s.image)
+	mux.HandleFunc("GET /static/app.css", staticCSS)
 	return secureHeaders(mux)
 }
 
@@ -56,7 +61,7 @@ func secureHeaders(next http.Handler) http.Handler {
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
-		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
 }

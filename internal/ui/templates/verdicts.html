@@ -1,0 +1,5 @@
+{{define "content"}}
+<p>{{range .Tabs}}<a href="/verdicts?kind={{.Kind}}">{{.Label}} ({{.N}})</a> &nbsp; {{end}}</p>
+<p class="note">Unknown means part of the evidence could not be inspected; the evidence lines list what blocked the verdict. Retired findings are excluded from counts and alerts.</p>
+{{if .Truncated}}<p class="note">Showing the first {{.Limit}} of {{.Total}}.</p>{{end}}
+{{template "rows" .Rows}}{{end}}

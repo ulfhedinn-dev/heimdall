@@ -1,0 +1,13 @@
+{{define "content"}}
+<div class="cards">
+<div class="card"><b>{{.Sum.Eliminated.Retired}}</b>eliminated (retired)</div>
+<div class="card"><b>{{.Sum.LeftToAct.Total}}</b>left to act on</div>
+<div class="card"><b>{{.Sum.LeftToAct.Critical}}</b>critical</div><div class="card"><b>{{.Sum.LeftToAct.High}}</b>high</div>
+<div class="card"><b>{{.Sum.LeftToAct.Medium}}</b>medium</div><div class="card"><b>{{.Sum.LeftToAct.Low}}</b>low</div>
+<div class="card"><b>{{.Sum.LeftToAct.Unknown}}</b>unknown severity</div>
+<div class="card"><b>{{.Sum.LeftToAct.Suggested}}</b>suggested not-affected (still open)</div></div>
+<p class="note">{{.Sum.Images.Counted}} images counted ({{.Sum.Images.Active}} active, {{.Sum.Images.Idle}} idle, {{.Sum.Images.Stale}} stale); {{.Sum.Images.Excluded}} excluded (historical or not yet scanned).</p>
+<h2>Images</h2>
+<table><thead><tr><th>Image</th><th>State</th><th>Scan</th><th>Crit</th><th>High</th><th>Med</th><th>Low</th><th>Retired</th><th>Suggested</th><th>SLA</th></tr></thead><tbody>
+{{range .Images}}<tr><td><a href="/images/{{.Digest}}">{{.Ref}}</a></td><td>{{.State}}</td><td>{{.Scan}}</td><td>{{.Crit}}</td><td>{{.High}}</td><td>{{.Med}}</td><td>{{.Low}}</td><td>{{.Retired}}</td><td>{{.Suggested}}</td><td>{{if .SLA}}breached{{end}}</td></tr>
+{{else}}<tr><td colspan="10">No images.</td></tr>{{end}}</tbody></table>{{end}}
