@@ -163,3 +163,44 @@ falsePositives:
 
 # Install the CRDs as part of the chart. Set to false to manage them out of band.
 installCRDs: true
+
+# ---- Heimdall operator UI ---------------------------------------------------
+# Read-mostly web UI (cmd/ui). Off by default. It trusts no network position:
+# every request needs a valid Cloudflare Access JWT (docs/ui-auth.md), and the
+# Service is ClusterIP only. Expose it through your Cloudflare tunnel.
+ui:
+  enabled: false
+  # Cloudflare Access settings. Both are required when ui.enabled=true.
+  access:
+    # https://<team>.cloudflareaccess.com
+    teamDomain: ""
+    # Application AUD tag(s) of the Access app in front of the UI.
+    audience: ""
+  port: 8090
+  image:
+    # Defaults to the operator image; the UI binary ships in the same image.
+    repository: ""
+    tag: ""
+  service:
+    port: 8090
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  # Ingress to the UI pod is denied except from the Cloudflare tunnel
+  # connector (cloudflared) pods selected here. Requires a CNI that enforces
+  # NetworkPolicy. Egress is not restricted (the UI needs the API server and
+  # Cloudflare's key endpoint).
+  networkPolicy:
+    enabled: true
+    connector:
+      namespace: cloudflared
+      podLabels:
+        app.kubernetes.io/name: cloudflared
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

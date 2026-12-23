@@ -48,3 +48,13 @@ login, fetch `<team domain>/cdn-cgi/access/get-identity` with the user's
 After wiring the Access policy, confirm with a GitHub account that is *not* in
 `ulfhedinn-dev` that login is refused by Cloudflare, and that a request sent
 straight to the Service (bypassing the tunnel) without a token gets `401`.
+
+## Chart values
+`ui.enabled=true` (default off) deploys the UI with `ui.access.teamDomain` and
+`ui.access.audience` (both required; the render fails without them). The
+Service is ClusterIP; point the Cloudflare tunnel at
+`http://<release>-heimdall-ui.<namespace>:8090`. The NetworkPolicy admits only
+pods matching `ui.networkPolicy.connector` (default: label
+`app.kubernetes.io/name=cloudflared` in namespace `cloudflared`); adjust to
+your connector. The UI's ServiceAccount can read ImageInventory and
+VulnerabilityReport, write VerdictOverride, and cannot read Secrets.

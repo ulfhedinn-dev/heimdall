@@ -1,0 +1,25 @@
+{{- if and .Values.ui.enabled .Values.ui.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "heimdall.ui.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heimdall.ui.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "heimdall.ui.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "ui.networkPolicy.connector.namespace is required" .Values.ui.networkPolicy.connector.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml (required "ui.networkPolicy.connector.podLabels is required" .Values.ui.networkPolicy.connector.podLabels) | nindent 14 }}
+      ports:
+        - port: http
+          protocol: TCP
+{{- end }}
