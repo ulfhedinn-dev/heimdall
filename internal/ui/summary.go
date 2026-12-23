@@ -60,18 +60,7 @@ type LeftToAct struct {
 // they are joined by image digest and superseded reports are ignored.
 func Summarize(now time.Time, invs []heimdallv1alpha1.ImageInventory, reports []heimdallv1alpha1.VulnerabilityReport) Summary {
 	s := Summary{GeneratedAt: now.UTC()}
-	// One report per digest is expected. If there are several, use the most
-	// recently generated (name breaks ties) so the result is deterministic.
-	latest := map[string]*heimdallv1alpha1.VulnerabilityReport{}
-	for i := range reports {
-		r := &reports[i]
-		if r.Spec.SupersededBy != "" {
-			continue
-		}
-		if cur, ok := latest[r.Spec.ImageDigest]; !ok || newerReport(r, cur) {
-			latest[r.Spec.ImageDigest] = r
-		}
-	}
+	latest := latestReports(reports)
 	unknownByDigest := map[string]int{}
 	for d, r := range latest {
 		unknownByDigest[d] = r.Status.Summary.Unknown
@@ -141,4 +130,21 @@ func SummaryFrom(ctx context.Context, reader client.Reader, now time.Time) (Summ
 		return Summary{}, err
 	}
 	return Summarize(now, invs.Items, reps.Items), nil
+}
+
+// latestReports picks one report per digest, ignoring superseded ones. If
+// there are several, the most recently generated wins (name breaks ties) so the
+// result is deterministic.
+func latestReports(reports []heimdallv1alpha1.VulnerabilityReport) map[string]*heimdallv1alpha1.VulnerabilityReport {
+	latest := map[string]*heimdallv1alpha1.VulnerabilityReport{}
+	for i := range reports {
+		r := &reports[i]
+		if r.Spec.SupersededBy != "" {
+			continue
+		}
+		if cur, ok := latest[r.Spec.ImageDigest]; !ok || newerReport(r, cur) {
+			latest[r.Spec.ImageDigest] = r
+		}
+	}
+	return latest
 }

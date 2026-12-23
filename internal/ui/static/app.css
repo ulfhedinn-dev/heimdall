@@ -1,0 +1,9 @@
+body{font:14px/1.4 system-ui,sans-serif;margin:0;color:#1b1f23;background:#fafbfc}
+header{background:#24292f;padding:.6rem 1rem}header a{color:#fff;margin-right:1rem;text-decoration:none}
+main{padding:1rem;max-width:1400px;margin:auto}
+table{border-collapse:collapse;width:100%;background:#fff}th,td{border:1px solid #d0d7de;padding:.3rem .5rem;text-align:left;vertical-align:top}
+th{background:#f6f8fa}h2{margin-top:1.5rem}form.filters{display:flex;flex-wrap:wrap;gap:.5rem;margin:.5rem 0}
+.sev-CRITICAL{color:#a40e26;font-weight:700}.sev-HIGH{color:#bc4c00;font-weight:700}.sev-MEDIUM{color:#7d4e00}
+.v-retired{color:#1a7f37}.v-suggested{color:#0969da}.v-unknown{color:#9a6700}.v-affected{color:#a40e26}
+ul.ev{margin:0;padding-left:1.1rem}code{font-size:12px}.note{color:#57606a}
+.cards{display:flex;gap:1rem;flex-wrap:wrap}.card{background:#fff;border:1px solid #d0d7de;padding:.7rem 1rem;min-width:8rem}.card b{font-size:1.6rem;display:block}
