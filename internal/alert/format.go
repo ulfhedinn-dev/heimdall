@@ -62,6 +62,7 @@ type group struct {
 	findings              []scanner.Finding
 	topRank               int
 	deadline              time.Time // earliest SLA deadline; zero if none
+	images                []string  // batch messages only: rendered image labels
 }
 
 func (g *group) fixable() bool { return g.fixedIn != "" }
@@ -91,8 +92,13 @@ func groupFindings(findings []scanner.Finding, t Target, f format) []*group {
 	for _, g := range groups {
 		sortFindings(g.findings)
 	}
-	// Fixable groups first (they are what you can act on now), then by
-	// severity, nearest deadline, and package name.
+	sortGroups(groups)
+	return groups
+}
+
+// sortGroups puts fixable groups first (they are what you can act on now),
+// then orders by severity, nearest deadline, and package name.
+func sortGroups(groups []*group) {
 	sort.SliceStable(groups, func(i, j int) bool {
 		a, b := groups[i], groups[j]
 		if a.fixable() != b.fixable() {
@@ -112,7 +118,6 @@ func groupFindings(findings []scanner.Finding, t Target, f format) []*group {
 		}
 		return a.version < b.version
 	})
-	return groups
 }
 
 func sortFindings(fs []scanner.Finding) {

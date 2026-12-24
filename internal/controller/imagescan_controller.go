@@ -185,7 +185,26 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Only findings not present in the previously stored report are sent, so
 	// operator restarts and periodic rescans don't repeat old alerts.
-	if r.Alerter != nil && len(newFindings) > 0 {
+	queuer, async := r.Alerter.(alert.Enqueuer)
+	switch {
+	case async && (len(newFindings) > 0 || queuer.Queued(inv.Spec.ImageDigest)):
+		// Batched delivery: the alert is sent with other images' alerts
+		// later. The report keeps its alert-pending annotation until the
+		// batcher reports delivery (MarkDelivered), so a restart before then
+		// re-announces it. An empty set withdraws a queued alert.
+		alertReport := *report
+		alertReport.Findings = newFindings
+		queued, err := queuer.Enqueue(ctx, &alertReport, alertTarget(&inv, firstSeen))
+		if err != nil {
+			logger.Error(err, "queue alert")
+		}
+		if queued {
+			break
+		}
+		if err := r.clearAlertPending(ctx, &inv); err != nil {
+			logger.Error(err, "clear alert-pending annotation")
+		}
+	case r.Alerter != nil && len(newFindings) > 0:
 		alertReport := *report
 		alertReport.Findings = newFindings
 		if alertErr := r.Alerter.Notify(ctx, &alertReport, alertTarget(&inv, firstSeen)); alertErr != nil {
@@ -198,11 +217,13 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{RequeueAfter: delay}, nil
 		}
 		alertsTotal.WithLabelValues("sent").Inc()
-	}
-	// Delivered, or nothing left to announce (e.g. the CVEs were fixed while
-	// an alert was pending): drop any pending marker.
-	if err := r.clearAlertPending(ctx, &inv); err != nil {
-		logger.Error(err, "clear alert-pending annotation")
+		fallthrough
+	default:
+		// Delivered, or nothing left to announce (e.g. the CVEs were fixed
+		// while an alert was pending): drop any pending marker.
+		if err := r.clearAlertPending(ctx, &inv); err != nil {
+			logger.Error(err, "clear alert-pending annotation")
+		}
 	}
 
 	logger.Info("scan complete", "image", inv.Spec.ImageRef, "findings", len(report.Findings), "new", len(newFindings), "notAffected", len(report.Findings)-len(scanner.Actionable(report.Findings)), "state", ev.res.State)
@@ -416,6 +437,25 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 	return newFindings, firstSeen, r.Status().Update(ctx, report)
 }
 
+// MarkDelivered clears the alert-pending marker of the reports for the given
+// digests. The batcher calls it after Slack accepted a batched message.
+func (r *ImageScanReconciler) MarkDelivered(ctx context.Context, digests []string) {
+	logger := log.FromContext(ctx)
+	alertsTotal.WithLabelValues("sent").Inc()
+	for _, d := range digests {
+		inv := &heimdallv1alpha1.ImageInventory{Spec: heimdallv1alpha1.ImageInventorySpec{ImageDigest: d}}
+		if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error { return r.clearAlertPending(ctx, inv) }); err != nil {
+			logger.Error(err, "clear alert-pending annotation after batched delivery", "digest", d)
+		}
+	}
+}
+
+// AlertFailed records a failed batched post. The batcher retries it.
+func (r *ImageScanReconciler) AlertFailed(err error, digests []string) {
+	alertsTotal.WithLabelValues("error").Inc()
+	log.Log.WithName("alert").Error(err, "batched alert dispatch, will retry", "images", len(digests))
+}
+
 // alertPendingAnnotation marks a VulnerabilityReport whose new findings were
 // stored but not yet delivered to the alerter.
 const alertPendingAnnotation = "heimdall.ulfhedinn.dev/alert-pending"
@@ -460,6 +500,11 @@ func (r *ImageScanReconciler) alertState(ctx context.Context, inv *heimdallv1alp
 	}
 	if report.Annotations[alertPendingAnnotation] != "true" {
 		return alertState{}
+	}
+	if q, ok := r.Alerter.(alert.Enqueuer); ok && q.Queued(inv.Spec.ImageDigest) {
+		// Waiting in the batcher: delivery clears the marker. Don't rescan
+		// to retry; the batcher retries a failed post itself.
+		return alertState{pending: true, wait: alertMinBackoff}
 	}
 	attempts, _ := strconv.Atoi(report.Annotations[alertAttemptsAnnotation])
 	last, err := time.Parse(time.RFC3339, report.Annotations[alertLastAttemptAnnotation])

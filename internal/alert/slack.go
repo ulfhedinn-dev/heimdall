@@ -101,37 +101,29 @@ func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report, targe
 	if report == nil {
 		return nil
 	}
-	threshold := scanner.SeverityRank(scannerSeverityFromAPI(s.MinSeverity))
-	now := time.Now()
-	if s.Now != nil {
-		now = s.Now()
-	}
-	// Collect new findings and update the TTL map under the lock.
-	var newOnes []scanner.Finding
-	s.mu.Lock()
-	// Lazy-prune entries older than notifiedTTL to keep memory bounded.
-	for k, t := range s.notifiedAt {
-		if now.Sub(t) > notifiedTTL {
-			delete(s.notifiedAt, k)
-		}
-	}
-	for _, f := range report.Findings {
-		if scanner.SeverityRank(f.Severity) < threshold {
-			continue
-		}
-		key := report.ImageDigest + ":" + f.VulnID + "|" + f.PackageName
-		if t, ok := s.notifiedAt[key]; ok && now.Sub(t) <= notifiedTTL {
-			continue
-		}
-		newOnes = append(newOnes, f)
-	}
-	s.mu.Unlock()
-
+	now := s.now()
+	newOnes := s.selectNew(report.ImageDigest, report.Findings, now)
 	if len(newOnes) == 0 {
 		return nil
 	}
+	if err := s.post(ctx, buildPayload(report, newOnes, target, s.format(now))); err != nil {
+		return err
+	}
+	// Only record findings as announced once Slack accepted them, so a failed
+	// send is retried instead of being deduplicated away.
+	s.markNotified(report.ImageDigest, newOnes, now)
+	return nil
+}
 
-	payload := buildPayload(report, newOnes, target, format{
+func (s *SlackAlerter) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *SlackAlerter) format(now time.Time) format {
+	return format{
 		Channel:     s.Channel,
 		Username:    s.Username,
 		IconEmoji:   s.IconEmoji,
@@ -139,7 +131,43 @@ func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report, targe
 		SLACritical: s.SLACritical,
 		SLAHigh:     s.SLAHigh,
 		Now:         now,
-	})
+	}
+}
+
+// selectNew returns the findings at or above MinSeverity that were not
+// announced for this digest within notifiedTTL.
+func (s *SlackAlerter) selectNew(digest string, findings []scanner.Finding, now time.Time) []scanner.Finding {
+	threshold := scanner.SeverityRank(scannerSeverityFromAPI(s.MinSeverity))
+	var out []scanner.Finding
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Lazy-prune entries older than notifiedTTL to keep memory bounded.
+	for k, t := range s.notifiedAt {
+		if now.Sub(t) > notifiedTTL {
+			delete(s.notifiedAt, k)
+		}
+	}
+	for _, f := range findings {
+		if scanner.SeverityRank(f.Severity) < threshold {
+			continue
+		}
+		if t, ok := s.notifiedAt[digest+":"+f.VulnID+"|"+f.PackageName]; ok && now.Sub(t) <= notifiedTTL {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func (s *SlackAlerter) markNotified(digest string, findings []scanner.Finding, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range findings {
+		s.notifiedAt[digest+":"+f.VulnID+"|"+f.PackageName] = now
+	}
+}
+
+func (s *SlackAlerter) post(ctx context.Context, payload slackPayload) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal slack payload: %w", err)
@@ -157,14 +185,6 @@ func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report, targe
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("slack webhook returned HTTP %d", resp.StatusCode)
 	}
-
-	// Only record findings as announced once Slack accepted them, so a failed
-	// send is retried instead of being deduplicated away.
-	s.mu.Lock()
-	for _, f := range newOnes {
-		s.notifiedAt[report.ImageDigest+":"+f.VulnID+"|"+f.PackageName] = now
-	}
-	s.mu.Unlock()
 	return nil
 }
 

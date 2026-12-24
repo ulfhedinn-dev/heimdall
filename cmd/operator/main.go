@@ -60,6 +60,8 @@ type config struct {
 	slackWebhook string
 	minSeverity  string
 	uiBaseURL    string
+	batchQuiet   time.Duration
+	batchMaxWait time.Duration
 
 	trivyCacheDir string
 	trivyOffline  bool
@@ -105,6 +107,8 @@ func parseFlags() config {
 
 	flag.StringVar(&cfg.slackWebhook, "slack-webhook-url", envOrDefault("HEIMDALL_SLACK_WEBHOOK", ""), "Slack incoming webhook URL. Empty disables alerts.")
 	flag.StringVar(&cfg.minSeverity, "min-severity", envOrDefault("HEIMDALL_MIN_SEVERITY", "HIGH"), "Minimum severity for Slack alerts (LOW|MEDIUM|HIGH|CRITICAL).")
+	flag.DurationVar(&cfg.batchQuiet, "alert-batch-quiet", alert.DefaultBatchQuiet, "Batch Slack alerts: send one message once no new image has been queued for this long. 0 sends one message per image immediately.")
+	flag.DurationVar(&cfg.batchMaxWait, "alert-batch-max-wait", alert.DefaultBatchMaxWait, "Upper bound on how long a batched alert waits after its first image.")
 	flag.StringVar(&cfg.uiBaseURL, "ui-base-url", envOrDefault("HEIMDALL_UI_BASE_URL", ""), "Public URL of the Heimdall UI (e.g. https://heimdall.example.com). Alerts link to it; empty means no links.")
 
 	flag.StringVar(&cfg.trivyCacheDir, "trivy-cache-dir", envOrDefault("TRIVY_CACHE_DIR", "/var/cache/heimdall/trivy"), "Trivy cache directory.")
@@ -202,10 +206,17 @@ func main() {
 	// Alerter.
 	minSev := heimdallv1alpha1.Severity(cfg.minSeverity)
 	alerter := alert.NewSlackAlerter(cfg.slackWebhook, minSev)
+	var batcher *alert.Batcher
 	if s, ok := alerter.(*alert.SlackAlerter); ok {
 		s.UIBaseURL = cfg.uiBaseURL
 		s.SLACritical = cfg.slaCritical
 		s.SLAHigh = cfg.slaHigh
+		if cfg.batchQuiet > 0 {
+			batcher = alert.NewBatcher(s)
+			batcher.Quiet = cfg.batchQuiet
+			batcher.MaxWait = max(cfg.batchMaxWait, cfg.batchQuiet)
+			alerter = batcher
+		}
 	}
 
 	// False-positive rules.
@@ -238,7 +249,7 @@ func main() {
 	}
 
 	// Image scan controller: scans each inventory record.
-	if err := (&controller.ImageScanReconciler{
+	scanReconciler := &controller.ImageScanReconciler{
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),
 		Scanner:       trivy,
@@ -257,9 +268,18 @@ func main() {
 		},
 		StaleScanInterval: cfg.staleScanInterval,
 		Assessor:          assessor,
-	}).SetupWithManager(mgr); err != nil {
+	}
+	if err := scanReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up ImageScanReconciler")
 		os.Exit(1)
+	}
+	if batcher != nil {
+		batcher.OnDelivered = scanReconciler.MarkDelivered
+		batcher.OnFailed = scanReconciler.AlertFailed
+		if err := mgr.Add(batcher); err != nil {
+			setupLog.Error(err, "add alert batcher")
+			os.Exit(1)
+		}
 	}
 
 	if err := controller.RegisterInventoryStateMetric(mgr.GetClient()); err != nil {
