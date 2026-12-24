@@ -1,0 +1,168 @@
+package controller
+
+import (
+	"context"
+	"sort"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
+	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
+)
+
+const nginxRepo = "docker.io/library/nginx"
+
+func repoInventory(name, digest string, owner *heimdallv1alpha1.WorkloadRef, ns string) *heimdallv1alpha1.ImageInventory {
+	inv := &heimdallv1alpha1.ImageInventory{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"heimdall.ulfhedinn.dev/image-repo": safeRepoLabel(nginxRepo)}},
+		Spec: heimdallv1alpha1.ImageInventorySpec{
+			ImageRef: "nginx:1.27", ImageDigest: digest, ImageRepository: nginxRepo,
+			Pods: []heimdallv1alpha1.PodRef{{Namespace: ns, Name: name + "-pod", UID: name, ContainerName: "c"}},
+		},
+	}
+	inv.Status.LastSeenWorkload = owner
+	return inv
+}
+
+func priorReport(digest string, pending bool, findings ...heimdallv1alpha1.Finding) *heimdallv1alpha1.VulnerabilityReport {
+	r := &heimdallv1alpha1.VulnerabilityReport{
+		ObjectMeta: metav1.ObjectMeta{Name: reportNameForDigest(digest)},
+		Spec:       heimdallv1alpha1.VulnerabilityReportSpec{ImageDigest: digest, Findings: findings},
+	}
+	if pending {
+		r.Annotations = map[string]string{alertPendingAnnotation: "true"}
+	}
+	return r
+}
+
+func alertedIDs(al *recordingAlerter) []string {
+	al.mu.Lock()
+	defer al.mu.Unlock()
+	var ids []string
+	for _, r := range al.reports {
+		for _, f := range r.Findings {
+			ids = append(ids, f.VulnID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func TestUpgradeCarriesOverAnnouncedFindings(t *testing.T) {
+	old := metav1.NewTime(time.Now().Add(-20 * 24 * time.Hour).Truncate(time.Second))
+	deploy := &heimdallv1alpha1.WorkloadRef{Kind: "Deployment", Namespace: "web", Name: "api", UID: "d1"}
+	otherDeploy := &heimdallv1alpha1.WorkloadRef{Kind: "Deployment", Namespace: "web", Name: "other", UID: "d2"}
+	retired := &heimdallv1alpha1.Assessment{Status: heimdallv1alpha1.AssessmentNotAffected, Applied: true, Rule: "r"}
+	prevFindings := []heimdallv1alpha1.Finding{
+		{VulnID: "CVE-1", Severity: heimdallv1alpha1.SeverityHigh, PackageName: "openssl", FixedIn: "3.0.2", FirstSeen: &old},
+		{VulnID: "CVE-R", Severity: heimdallv1alpha1.SeverityHigh, PackageName: "zlib", FirstSeen: &old, Assessment: retired},
+	}
+	scanned := []scanner.Finding{
+		{VulnID: "CVE-1", Severity: scanner.SeverityHigh, PackageName: "openssl", FixedIn: "3.0.2"},
+		{VulnID: "CVE-R", Severity: scanner.SeverityHigh, PackageName: "zlib"},
+		{VulnID: "CVE-3", Severity: scanner.SeverityCritical, PackageName: "libxml2"},
+	}
+
+	cases := []struct {
+		name        string
+		prevOwner   *heimdallv1alpha1.WorkloadRef
+		newOwner    *heimdallv1alpha1.WorkloadRef
+		prevNS      string
+		prevPending bool
+		want        []string
+		carried     bool
+	}{
+		// Same Deployment after a rollout: CVE-1 was announced for the old
+		// digest and is not announced again. CVE-R was retired there, so it
+		// was never announced.
+		{name: "same workload", prevOwner: deploy, newOwner: deploy, prevNS: "web", want: []string{"CVE-3", "CVE-R"}, carried: true},
+		{name: "different workload in the same namespace", prevOwner: otherDeploy, newOwner: deploy, prevNS: "web", want: []string{"CVE-1", "CVE-3", "CVE-R"}},
+		{name: "no known owner, shared namespace", prevNS: "web", want: []string{"CVE-3", "CVE-R"}, carried: true},
+		{name: "no known owner, other namespace", prevNS: "batch", want: []string{"CVE-1", "CVE-3", "CVE-R"}},
+		{name: "predecessor alert never delivered", prevOwner: deploy, newOwner: deploy, prevNS: "web", prevPending: true, want: []string{"CVE-1", "CVE-3", "CVE-R"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			prev := repoInventory("img-old", digestA, tc.prevOwner, tc.prevNS)
+			cur := repoInventory("img-new", digestB, tc.newOwner, "web")
+			c := newClient(t, prev, cur, priorReport(digestA, tc.prevPending, prevFindings...))
+			al := &recordingAlerter{}
+			r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: &fakeScanner{findings: scanned}, Alerter: al, Interval: time.Hour}
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cur.Name}}); err != nil {
+				t.Fatal(err)
+			}
+			got := alertedIDs(al)
+			if len(got) != len(tc.want) {
+				t.Fatalf("alerted %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("alerted %v, want %v", got, tc.want)
+				}
+			}
+
+			var report heimdallv1alpha1.VulnerabilityReport
+			if err := c.Get(ctx, types.NamespacedName{Name: reportNameForDigest(digestB)}, &report); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range report.Spec.Findings {
+				if f.VulnID != "CVE-1" {
+					continue
+				}
+				// A carried finding keeps its SLA start; otherwise it starts now.
+				if keeps := f.FirstSeen != nil && f.FirstSeen.Equal(&old); keeps != tc.carried {
+					t.Errorf("CVE-1 firstSeen = %v, carried = %v", f.FirstSeen, tc.carried)
+				}
+			}
+			if tc.carried {
+				al.mu.Lock()
+				first := al.targets[0].FirstSeen["CVE-1|openssl"]
+				al.mu.Unlock()
+				if !first.Equal(old.Time) {
+					t.Errorf("alert target firstSeen for CVE-1 = %v, want %v", first, old.Time)
+				}
+			}
+
+			// A rescan of the new digest still announces nothing old.
+			al.mu.Lock()
+			al.reports = nil
+			al.mu.Unlock()
+			r.Clock = func() time.Time { return time.Now().Add(2 * time.Hour) }
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cur.Name}}); err != nil {
+				t.Fatal(err)
+			}
+			if got := alertedIDs(al); len(got) != 0 {
+				t.Errorf("rescan alerted %v", got)
+			}
+		})
+	}
+}
+
+func TestPriorFindingsKeepsEarliestFirstSeen(t *testing.T) {
+	early := metav1.NewTime(time.Now().Add(-40 * 24 * time.Hour).Truncate(time.Second))
+	late := metav1.NewTime(time.Now().Add(-5 * 24 * time.Hour).Truncate(time.Second))
+	f := func(ts *metav1.Time) heimdallv1alpha1.Finding {
+		return heimdallv1alpha1.Finding{VulnID: "CVE-1", Severity: heimdallv1alpha1.SeverityHigh, PackageName: "openssl", FirstSeen: ts}
+	}
+	const digestC = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	cur := repoInventory("img-cur", digestC, nil, "web")
+	c := newClient(t,
+		repoInventory("img-a", digestA, nil, "web"), priorReport(digestA, false, f(&late)),
+		repoInventory("img-b", digestB, nil, "web"), priorReport(digestB, false, f(nil), f(&early)),
+		cur,
+	)
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme()}
+	prior := r.priorFindings(context.Background(), cur)
+	if got := prior["CVE-1|openssl"]; got == nil || !got.Equal(&early) {
+		t.Errorf("prior = %v, want %v", got, early)
+	}
+	cur.Spec.ImageRepository = ""
+	if prior := r.priorFindings(context.Background(), cur); prior != nil {
+		t.Errorf("no repository: prior = %v", prior)
+	}
+}

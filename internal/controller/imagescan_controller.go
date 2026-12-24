@@ -300,11 +300,14 @@ func (r *ImageScanReconciler) credentialProviderFor(ctx context.Context, inv *he
 // upsertReport writes the VulnerabilityReport for the inventory's digest and
 // returns the actionable findings that were not actionable in the previously
 // stored report. A finding that was retired as not affected and no longer is
-// counts as new. firstSeen maps findingKey to the first detection of findings
-// that were already stored (the SLA start).
+// counts as new, and so does a finding no earlier version of the image in the
+// same workload announced (see priorFindings). firstSeen maps findingKey to
+// the first detection of findings that were already stored or carried over
+// from an earlier version (the SLA start).
 func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) (newFindings []scanner.Finding, firstSeen map[string]time.Time, err error) {
 	report := &heimdallv1alpha1.VulnerabilityReport{}
 	report.Name = reportNameForDigest(inv.Spec.ImageDigest)
+	prior := r.priorFindings(ctx, inv)
 
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, report, func() error {
 		if err := controllerutil.SetControllerReference(inv, report, r.Scheme); err != nil {
@@ -338,11 +341,31 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 				announced[k] = f.FirstSeen
 			}
 		}
+		// Findings this digest has never stored but an earlier version of the
+		// image in the same workload already announced are carried over: they
+		// are not announced again and keep their first detection, so an
+		// upgrade that doesn't fix them doesn't restart their SLA.
+		carried := make(map[string]*metav1.Time, len(prior))
+		for k, t := range prior {
+			if _, ok := existing[k]; ok {
+				continue
+			}
+			carried[k] = t
+			announced[k] = t
+			existing[k] = t
+			if t != nil {
+				if firstSeen == nil {
+					firstSeen = map[string]time.Time{}
+				}
+				firstSeen[k] = t.Time
+			}
+		}
 		actionable := scanner.Actionable(rep.Findings)
 		newFindings = newFindingsSince(actionable, announced)
 		if report.Annotations[alertPendingAnnotation] == "true" {
-			// An earlier alert was not delivered: announce everything again.
-			newFindings = newFindingsSince(actionable, nil)
+			// An earlier alert was not delivered: announce everything again,
+			// except what an earlier version already announced.
+			newFindings = newFindingsSince(actionable, carried)
 		}
 		if r.Alerter != nil && len(newFindings) > 0 {
 			if report.Annotations == nil {

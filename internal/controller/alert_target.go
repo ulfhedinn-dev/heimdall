@@ -10,8 +10,8 @@ import (
 )
 
 // intermediateOwners are owner kinds that are normally managed by another
-// workload. The top-level owner's own ReplicaSet or Job (named
-// "<owner>-<suffix>") is not listed separately.
+// workload. The top-level owner's own ReplicaSet or Job is not listed
+// separately (see ownedBy).
 var intermediateOwners = map[string]bool{"ReplicaSet": true, "Job": true}
 
 // alertTarget describes where the inventoried image runs, for the alerter.
@@ -42,7 +42,7 @@ func alertTarget(inv *heimdallv1alpha1.ImageInventory, firstSeen map[string]time
 		return others[i].Name < others[j].Name
 	})
 	for _, w := range others {
-		if intermediateOwners[w.Kind] && top != nil && w.Namespace == top.Namespace && strings.HasPrefix(w.Name, top.Name+"-") {
+		if intermediateOwners[w.Kind] && top != nil && ownedBy(w, top) {
 			continue // the top owner's own ReplicaSet or Job
 		}
 		add(w.Kind, w.Namespace, w.Name)
@@ -62,4 +62,17 @@ func alertTarget(inv *heimdallv1alpha1.ImageInventory, firstSeen map[string]time
 	}
 	sort.Strings(t.Namespaces)
 	return t
+}
+
+// ownedBy reports whether w is named like a ReplicaSet or Job generated for
+// top: "<top>-<suffix>" in the same namespace, where the suffix is a single
+// token (a pod-template hash or a CronJob's scheduled time) with no further
+// "-". So Deployment "api" owns "api-5d9f8c" but not "api-worker-7d9f", the
+// ReplicaSet of Deployment "api-worker".
+func ownedBy(w heimdallv1alpha1.WorkloadRef, top *heimdallv1alpha1.WorkloadRef) bool {
+	if w.Namespace != top.Namespace {
+		return false
+	}
+	suffix, ok := strings.CutPrefix(w.Name, top.Name+"-")
+	return ok && suffix != "" && !strings.Contains(suffix, "-")
 }

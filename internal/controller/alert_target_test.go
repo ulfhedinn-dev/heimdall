@@ -43,6 +43,21 @@ func TestAlertTarget(t *testing.T) {
 		t.Errorf("alertTarget =\n%+v\nwant\n%+v", got, want)
 	}
 
+	// A ReplicaSet of a different Deployment whose name merely starts with
+	// the top owner's name is kept.
+	if ownedBy(heimdallv1alpha1.WorkloadRef{Namespace: "web", Name: "api-worker-7d9f"}, inv.Status.LastSeenWorkload) {
+		t.Error("api-worker-7d9f must not count as owned by api")
+	}
+	for _, name := range []string{"api", "api-", "api-5d9f8c"} {
+		w := heimdallv1alpha1.WorkloadRef{Namespace: "web", Name: name}
+		if got, want := ownedBy(w, inv.Status.LastSeenWorkload), name == "api-5d9f8c"; got != want {
+			t.Errorf("ownedBy(%q) = %v, want %v", name, got, want)
+		}
+	}
+	if ownedBy(heimdallv1alpha1.WorkloadRef{Namespace: "other", Name: "api-5d9f8c"}, inv.Status.LastSeenWorkload) {
+		t.Error("a ReplicaSet in another namespace is not owned")
+	}
+
 	// Without a top-level owner, direct owners are listed as they are.
 	inv.Status.LastSeenWorkload = nil
 	got = alertTarget(inv, nil)
