@@ -35,6 +35,11 @@ var (
 		Help: "Alert notifications by result (sent|error).",
 	}, []string{"result"})
 
+	digestTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "heimdall_digest_total",
+		Help: "Daily digest runs by result (sent|skipped|error).",
+	}, []string{"result"})
+
 	imageVulnerabilities = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "heimdall_image_vulnerabilities",
 		Help: "Vulnerabilities found in the latest scan of each image, by severity.",
@@ -47,7 +52,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(scansTotal, staleScansTotal, scanDuration, alertsTotal, imageVulnerabilities, imageNotAffected)
+	metrics.Registry.MustRegister(scansTotal, staleScansTotal, scanDuration, alertsTotal, digestTotal, imageVulnerabilities, imageNotAffected)
 	// Export every result at 0 from startup. A series that first appears at 1
 	// has no increase() in Prometheus, so alerts on the first scan error or
 	// failed Slack post would otherwise stay silent.

@@ -64,6 +64,8 @@ spec:
             - --min-severity={{ .Values.slack.minSeverity }}
             - --alert-batch-quiet={{ .Values.slack.batch.quiet }}
             - --alert-batch-max-wait={{ .Values.slack.batch.maxWait }}
+            - --digest-time={{ .Values.slack.digest.time }}
+            - --digest-timezone={{ .Values.slack.digest.timezone }}
             {{- with .Values.slack.uiBaseUrl }}
             - {{ printf "--ui-base-url=%s" . | quote }}
             {{- end }}
@@ -95,6 +97,11 @@ spec:
             # The root filesystem is read-only; give libraries a writable home.
             - name: HOME
               value: /tmp
+            # The daily digest records its last send in a Lease here.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             {{- if and (not .Values.slack.existingSecret) .Values.slack.webhookUrl }}
             - name: HEIMDALL_SLACK_WEBHOOK
               value: {{ .Values.slack.webhookUrl | quote }}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,7 +173,7 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
-	newFindings, firstSeen, err := r.upsertReport(ctx, &inv, report)
+	newFindings, firstSeen, err := r.upsertReport(ctx, &inv, report, stale)
 	if err != nil {
 		return r.markError(ctx, &inv, fmt.Errorf("persist report: %w", err))
 	}
@@ -325,7 +326,7 @@ func (r *ImageScanReconciler) credentialProviderFor(ctx context.Context, inv *he
 // same workload announced (see priorFindings). firstSeen maps findingKey to
 // the first detection of findings that were already stored or carried over
 // from an earlier version (the SLA start).
-func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) (newFindings []scanner.Finding, firstSeen map[string]time.Time, err error) {
+func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report, stale bool) (newFindings []scanner.Finding, firstSeen map[string]time.Time, err error) {
 	report := &heimdallv1alpha1.VulnerabilityReport{}
 	report.Name = reportNameForDigest(inv.Spec.ImageDigest)
 	prior := r.priorFindings(ctx, inv)
@@ -358,7 +359,9 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 				}
 				firstSeen[k] = f.FirstSeen.Time
 			}
-			if !apiFindingRetired(f) {
+			// Retired and "likely not affected" findings were not announced:
+			// if they become actionable they are announced as new.
+			if !apiFindingRetired(f) && !apiFindingSuggested(f) {
 				announced[k] = f.FirstSeen
 			}
 		}
@@ -390,7 +393,33 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 				firstSeen[k] = t.Time
 			}
 		}
-		actionable := scanner.Actionable(rep.Findings)
+		// Findings first stored while the image was Stale were not announced
+		// (they went to the digest). Once the image is in use again they are.
+		deferred := parseDeferred(report.Annotations[staleDeferredAnnotation])
+		if !stale && deferred.any() {
+			for k := range announced {
+				if _, c := carried[k]; !c && deferred.has(k) {
+					delete(announced, k)
+				}
+			}
+			delete(report.Annotations, staleDeferredAnnotation)
+		}
+		if stale {
+			// Remember what would have been announced, for later.
+			for _, f := range newFindingsSince(immediateFindings(rep.Findings, false), announced) {
+				deferred.add(findingKey(f.VulnID, f.PackageName))
+			}
+			if v := deferred.String(); v != "" {
+				if report.Annotations == nil {
+					report.Annotations = map[string]string{}
+				}
+				report.Annotations[staleDeferredAnnotation] = v
+			}
+		}
+		// Only findings that need action now are announced. Those a
+		// false-positive rule suggests are not affected, and everything on a
+		// Stale image (not in use), go to the daily digest instead.
+		actionable := immediateFindings(rep.Findings, stale)
 		newFindings = newFindingsSince(actionable, announced)
 		if report.Annotations[alertPendingAnnotation] == "true" {
 			// An earlier alert was not delivered: announce everything again,
@@ -481,6 +510,50 @@ func (r *ImageScanReconciler) AlertFailed(err error, digests []string) {
 // alertPendingAnnotation marks a VulnerabilityReport whose new findings were
 // stored but not yet delivered to the alerter.
 const alertPendingAnnotation = "heimdall.ulfhedinn.dev/alert-pending"
+
+// staleDeferredAnnotation lists, one findingKey per line, the findings first
+// stored while the image was Stale. They were not announced and are when the
+// image is in use again. "*" means all stored findings (the list was too
+// long).
+const staleDeferredAnnotation = "heimdall.ulfhedinn.dev/stale-deferred"
+
+// maxDeferredKeys bounds the staleDeferredAnnotation list.
+const maxDeferredKeys = 500
+
+type deferredSet struct {
+	all  bool
+	keys map[string]bool
+}
+
+func parseDeferred(v string) deferredSet {
+	d := deferredSet{keys: map[string]bool{}}
+	if v == "*" {
+		d.all = true
+		return d
+	}
+	for _, k := range strings.Split(v, "\n") {
+		if k != "" {
+			d.keys[k] = true
+		}
+	}
+	return d
+}
+
+func (d deferredSet) any() bool         { return d.all || len(d.keys) > 0 }
+func (d deferredSet) has(k string) bool { return d.all || d.keys[k] }
+func (d *deferredSet) add(k string)     { d.keys[k] = true }
+
+func (d deferredSet) String() string {
+	if d.all || len(d.keys) > maxDeferredKeys {
+		return "*"
+	}
+	keys := make([]string, 0, len(d.keys))
+	for k := range d.keys {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, "\n")
+}
 
 // alertPendingScanAnnotation records the scan time (RFC 3339) of the report
 // that set alertPendingAnnotation.
@@ -625,6 +698,27 @@ func countVerdicts(findings []scanner.Finding) (retired, suggested int) {
 // apiFindingRetired is scanner.Finding.Retired for a stored finding.
 func apiFindingRetired(f *heimdallv1alpha1.Finding) bool {
 	return f.Assessment != nil && f.Assessment.Applied && f.Assessment.Status == heimdallv1alpha1.AssessmentNotAffected
+}
+
+// apiFindingSuggested reports a stored finding with a NotAffected verdict that
+// is only a suggestion.
+func apiFindingSuggested(f *heimdallv1alpha1.Finding) bool {
+	return f.Assessment != nil && !f.Assessment.Applied && f.Assessment.Status == heimdallv1alpha1.AssessmentNotAffected
+}
+
+// immediateFindings returns the findings that are alerted as soon as they are
+// new: not retired, not suggested as not affected, and not on a Stale image.
+func immediateFindings(findings []scanner.Finding, stale bool) []scanner.Finding {
+	if stale {
+		return nil
+	}
+	out := make([]scanner.Finding, 0, len(findings))
+	for _, f := range findings {
+		if !f.Retired() && !f.Suggested() {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // newFindingsSince returns the findings whose key is not in existing.

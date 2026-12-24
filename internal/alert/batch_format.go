@@ -30,6 +30,55 @@ func buildBatchPayload(items []batchItem, f format) slackPayload {
 	if f.Now.IsZero() {
 		f.Now = time.Now()
 	}
+	groups, all := groupBatch(items, f)
+	total, fixable, noFix := len(all), 0, 0
+	for _, fd := range all {
+		if fd.FixedIn != "" {
+			fixable++
+		} else {
+			noFix++
+		}
+	}
+	critical, high, medium, low, _ := scanner.Summarize(all)
+	icon := ":large_orange_circle:"
+	if critical > 0 {
+		icon = ":red_circle:"
+	}
+	summary := fmt.Sprintf("%d new %s in %d images (%s)", total, plural(total, "finding", "findings"), len(items), severityCounts(critical, high, medium, low))
+	split := fmt.Sprintf("%d fixable, %d no fix yet", fixable, noFix)
+	text := fmt.Sprintf("%s %s; %s", icon, summary, split)
+	blocks := []block{section(fmt.Sprintf("%s *%s* · %s", icon, summary, split))}
+
+	shown := groups
+	if len(shown) > maxGroups {
+		shown = shown[:maxGroups]
+	}
+	for _, g := range shown {
+		blocks = append(blocks, section(describeGroup(g, f)+"\n"+describeImages(g.images)))
+	}
+
+	vulnsURL := uiPageURL(f.UIBaseURL, "/vulnerabilities")
+	var ctx []string
+	if hidden := len(groups) - len(shown); hidden > 0 {
+		more := fmt.Sprintf("+%d more %s", hidden, plural(hidden, "package", "packages"))
+		if vulnsURL != "" {
+			more = link(vulnsURL, more+" in Heimdall")
+		}
+		ctx = append(ctx, more)
+	}
+	if vulnsURL != "" {
+		ctx = append(ctx, link(vulnsURL, "Open vulnerabilities in Heimdall"))
+	}
+	if len(ctx) > 0 {
+		blocks = append(blocks, contextBlock(strings.Join(ctx, " · ")))
+	}
+	return slackPayload{Channel: f.Channel, Username: f.Username, IconEmoji: f.IconEmoji, Text: text, Blocks: blocks}
+}
+
+// groupBatch groups the findings of several images by package bump, naming
+// the images in each group, and returns the groups in display order with
+// every finding.
+func groupBatch(items []batchItem, f format) ([]*group, []scanner.Finding) {
 	sort.SliceStable(items, func(i, j int) bool { return items[i].report.ImageRef < items[j].report.ImageRef })
 
 	type cveState struct {
@@ -40,18 +89,11 @@ func buildBatchPayload(items []batchItem, f format) slackPayload {
 	cves := map[*group]map[string]*cveState{}
 	imgSeen := map[*group]map[string]bool{}
 	var groups []*group
-	total, fixable, noFix := 0, 0, 0
 	var all []scanner.Finding
 	for _, it := range items {
 		label := imageLabel(it, f)
 		for _, fd := range it.findings {
-			total++
 			all = append(all, fd)
-			if fd.FixedIn != "" {
-				fixable++
-			} else {
-				noFix++
-			}
 			k := fd.PackageName + "\x00" + fd.Version + "\x00" + fd.FixedIn
 			g, ok := byKey[k]
 			if !ok {
@@ -95,40 +137,7 @@ func buildBatchPayload(items []batchItem, f format) slackPayload {
 	}
 	sortGroups(groups)
 
-	critical, high, medium, low, _ := scanner.Summarize(all)
-	icon := ":large_orange_circle:"
-	if critical > 0 {
-		icon = ":red_circle:"
-	}
-	summary := fmt.Sprintf("%d new %s in %d images (%s)", total, plural(total, "finding", "findings"), len(items), severityCounts(critical, high, medium, low))
-	split := fmt.Sprintf("%d fixable, %d no fix yet", fixable, noFix)
-	text := fmt.Sprintf("%s %s; %s", icon, summary, split)
-	blocks := []block{section(fmt.Sprintf("%s *%s* · %s", icon, summary, split))}
-
-	shown := groups
-	if len(shown) > maxGroups {
-		shown = shown[:maxGroups]
-	}
-	for _, g := range shown {
-		blocks = append(blocks, section(describeGroup(g, f)+"\n"+describeImages(g.images)))
-	}
-
-	vulnsURL := uiPageURL(f.UIBaseURL, "/vulnerabilities")
-	var ctx []string
-	if hidden := len(groups) - len(shown); hidden > 0 {
-		more := fmt.Sprintf("+%d more %s", hidden, plural(hidden, "package", "packages"))
-		if vulnsURL != "" {
-			more = link(vulnsURL, more+" in Heimdall")
-		}
-		ctx = append(ctx, more)
-	}
-	if vulnsURL != "" {
-		ctx = append(ctx, link(vulnsURL, "Open vulnerabilities in Heimdall"))
-	}
-	if len(ctx) > 0 {
-		blocks = append(blocks, contextBlock(strings.Join(ctx, " · ")))
-	}
-	return slackPayload{Channel: f.Channel, Username: f.Username, IconEmoji: f.IconEmoji, Text: text, Blocks: blocks}
+	return groups, all
 }
 
 // imageLabel names an image by where it runs, linked to its UI page:

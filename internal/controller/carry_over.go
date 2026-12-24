@@ -22,8 +22,8 @@ import (
 // top-level workload (a Deployment keeps its UID across rollouts) or, when
 // either side has no known top-level owner, in a shared namespace.
 //
-// Findings retired as not affected in the predecessor were never announced
-// and are left out. A predecessor whose own alert is still pending is
+// Findings retired, or suggested as not affected, in the predecessor were
+// never announced and are left out. A predecessor whose own alert is still pending is
 // skipped entirely, because its findings have not been delivered.
 func (r *ImageScanReconciler) priorFindings(ctx context.Context, inv *heimdallv1alpha1.ImageInventory) map[string]*metav1.Time {
 	if inv.Spec.ImageRepository == "" {
@@ -50,8 +50,8 @@ func (r *ImageScanReconciler) priorFindings(ctx context.Context, inv *heimdallv1
 		}
 		for j := range report.Spec.Findings {
 			f := &report.Spec.Findings[j]
-			if apiFindingRetired(f) {
-				continue
+			if apiFindingRetired(f) || apiFindingSuggested(f) {
+				continue // never announced
 			}
 			if prior == nil {
 				prior = map[string]*metav1.Time{}
