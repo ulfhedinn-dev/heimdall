@@ -172,7 +172,7 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
-	newFindings, err := r.upsertReport(ctx, &inv, report)
+	newFindings, firstSeen, err := r.upsertReport(ctx, &inv, report)
 	if err != nil {
 		return r.markError(ctx, &inv, fmt.Errorf("persist report: %w", err))
 	}
@@ -188,7 +188,7 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if r.Alerter != nil && len(newFindings) > 0 {
 		alertReport := *report
 		alertReport.Findings = newFindings
-		if alertErr := r.Alerter.Notify(ctx, &alertReport); alertErr != nil {
+		if alertErr := r.Alerter.Notify(ctx, &alertReport, alertTarget(&inv, firstSeen)); alertErr != nil {
 			// The report keeps its alert-pending annotation, so a later
 			// reconcile retries (with backoff) even though the findings are
 			// already stored.
@@ -300,13 +300,13 @@ func (r *ImageScanReconciler) credentialProviderFor(ctx context.Context, inv *he
 // upsertReport writes the VulnerabilityReport for the inventory's digest and
 // returns the actionable findings that were not actionable in the previously
 // stored report. A finding that was retired as not affected and no longer is
-// counts as new.
-func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) ([]scanner.Finding, error) {
+// counts as new. firstSeen maps findingKey to the first detection of findings
+// that were already stored (the SLA start).
+func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) (newFindings []scanner.Finding, firstSeen map[string]time.Time, err error) {
 	report := &heimdallv1alpha1.VulnerabilityReport{}
 	report.Name = reportNameForDigest(inv.Spec.ImageDigest)
 
-	var newFindings []scanner.Finding
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, report, func() error {
+	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, report, func() error {
 		if err := controllerutil.SetControllerReference(inv, report, r.Scheme); err != nil {
 			return err
 		}
@@ -328,6 +328,12 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 			f := &report.Spec.Findings[i]
 			k := findingKey(f.VulnID, f.PackageName)
 			existing[k] = f.FirstSeen
+			if f.FirstSeen != nil {
+				if firstSeen == nil {
+					firstSeen = map[string]time.Time{}
+				}
+				firstSeen[k] = f.FirstSeen.Time
+			}
 			if !apiFindingRetired(f) {
 				announced[k] = f.FirstSeen
 			}
@@ -357,7 +363,7 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Update status subresource.
@@ -375,7 +381,7 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 			SuggestedNotAffected: suggested,
 		},
 	}
-	return newFindings, r.Status().Update(ctx, report)
+	return newFindings, firstSeen, r.Status().Update(ctx, report)
 }
 
 // alertPendingAnnotation marks a VulnerabilityReport whose new findings were

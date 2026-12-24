@@ -250,12 +250,14 @@ func (f *fakeScanner) Scan(_ context.Context, req scanner.Request) (*scanner.Rep
 type recordingAlerter struct {
 	mu      sync.Mutex
 	reports []*scanner.Report
+	targets []alert.Target
 }
 
-func (a *recordingAlerter) Notify(_ context.Context, r *scanner.Report) error {
+func (a *recordingAlerter) Notify(_ context.Context, r *scanner.Report, t alert.Target) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.reports = append(a.reports, r)
+	a.targets = append(a.targets, t)
 	return nil
 }
 
@@ -434,14 +436,14 @@ type flakyAlerter struct {
 	fail bool
 }
 
-func (a *flakyAlerter) Notify(ctx context.Context, r *scanner.Report) error {
+func (a *flakyAlerter) Notify(ctx context.Context, r *scanner.Report, t alert.Target) error {
 	if a.fail {
 		a.mu.Lock()
 		a.reports = append(a.reports, r)
 		a.mu.Unlock()
 		return errors.New("slack down")
 	}
-	return a.recordingAlerter.Notify(ctx, r)
+	return a.recordingAlerter.Notify(ctx, r, t)
 }
 
 // Findings are persisted before alerting, so a failed alert must be retried

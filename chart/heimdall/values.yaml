@@ -98,6 +98,9 @@ slack:
   existingSecret: ""
   # Minimum severity that triggers an alert: LOW | MEDIUM | HIGH | CRITICAL
   minSeverity: HIGH
+  # Public URL of the Heimdall UI (e.g. https://heimdall.example.com). Alerts
+  # link each image to its page there. Empty: no links.
+  uiBaseUrl: ""
 
 scan:
   # How frequently to rescan each unique image digest.

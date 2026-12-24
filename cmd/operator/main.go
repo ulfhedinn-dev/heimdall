@@ -59,6 +59,7 @@ type config struct {
 
 	slackWebhook string
 	minSeverity  string
+	uiBaseURL    string
 
 	trivyCacheDir string
 	trivyOffline  bool
@@ -104,6 +105,7 @@ func parseFlags() config {
 
 	flag.StringVar(&cfg.slackWebhook, "slack-webhook-url", envOrDefault("HEIMDALL_SLACK_WEBHOOK", ""), "Slack incoming webhook URL. Empty disables alerts.")
 	flag.StringVar(&cfg.minSeverity, "min-severity", envOrDefault("HEIMDALL_MIN_SEVERITY", "HIGH"), "Minimum severity for Slack alerts (LOW|MEDIUM|HIGH|CRITICAL).")
+	flag.StringVar(&cfg.uiBaseURL, "ui-base-url", envOrDefault("HEIMDALL_UI_BASE_URL", ""), "Public URL of the Heimdall UI (e.g. https://heimdall.example.com). Alerts link to it; empty means no links.")
 
 	flag.StringVar(&cfg.trivyCacheDir, "trivy-cache-dir", envOrDefault("TRIVY_CACHE_DIR", "/var/cache/heimdall/trivy"), "Trivy cache directory.")
 	flag.BoolVar(&cfg.trivyOffline, "trivy-offline", envTrue("TRIVY_OFFLINE"), "Skip Trivy DB updates (expects a pre-populated cache).")
@@ -200,6 +202,11 @@ func main() {
 	// Alerter.
 	minSev := heimdallv1alpha1.Severity(cfg.minSeverity)
 	alerter := alert.NewSlackAlerter(cfg.slackWebhook, minSev)
+	if s, ok := alerter.(*alert.SlackAlerter); ok {
+		s.UIBaseURL = cfg.uiBaseURL
+		s.SLACritical = cfg.slaCritical
+		s.SLAHigh = cfg.slaHigh
+	}
 
 	// False-positive rules.
 	fpMode, err := evidence.ParseMode(cfg.falsePositiveMode)
