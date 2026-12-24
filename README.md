@@ -16,7 +16,7 @@ It is built for small clusters (it runs on Raspberry Pi): scans run one at a tim
 - **Pod watcher**: watches every `Pod` cluster-wide (regular, init, sidecar and ephemeral containers) and takes each container's image **digest** from the pod status. Containers whose image hasn't been pulled yet are picked up once they have a digest.
 - **Inventory**: keeps one cluster-scoped `ImageInventory` per unique digest, listing every pod that uses it. The record tracks `firstSeen` and `lastSeen` and the workload the image ran in. When the last pod is deleted the image is not dropped: it becomes **Idle** and keeps being scanned, because periodic workloads (CronJobs, batch runners, schedulers) vanish between runs but stay exposed. See [Idle and stale images](#idle-and-stale-images).
 - **Scanner**: runs the Trivy library **in-process** (no `trivy` binary, no `exec`) against the registry, scanning OS packages and language dependencies. The result is one `VulnerabilityReport` per digest. For multi-arch images, the variant matching the operator's own architecture is scanned. Each digest is rescanned on an interval (default hourly), so new CVEs in the Trivy DB show up without a redeploy.
-- **Alerts**: posts findings at or above a minimum severity (default HIGH) to a Slack incoming webhook. Only findings that weren't in the digest's previous report are sent. That state lives in the `VulnerabilityReport`, so restarts and rescans don't repeat old alerts.
+- **Alerts**: posts findings at or above a minimum severity (default HIGH) to a Slack incoming webhook. Only findings that weren't in the digest's previous report are sent. That state lives in the `VulnerabilityReport`, so restarts and rescans don't repeat old alerts. Each message leads with what to do: findings are grouped by the package bump that fixes them (`Bump openssl 3.0.13 → 3.0.15 · fixes CVE-…`), with the SLA deadline (`Fix by Dec 30`, or `Overdue by 3 days`). Findings without a fix follow as `No fix yet`. The header names the workloads running the image and its state (Active, Idle, Stale). With `slack.uiBaseUrl` set, the image and "+N more" link to its page in the [operator UI](docs/ui-views.md); CVE ids link to their advisory.
 - **Metrics**: Prometheus metrics on `:8080/metrics` (see [Metrics](#metrics)).
 - **Registry credentials**: images are pulled anonymously unless credentials are found:
   - the pod's `imagePullSecrets` (`kubernetes.io/dockerconfigjson` and `kubernetes.io/dockercfg`), read on demand
@@ -48,6 +48,7 @@ Useful chart values (see [`values.yaml`](chart/heimdall/values.yaml) for all):
 | --- | --- | --- |
 | `slack.existingSecret` | `""` | Secret with the webhook URL under key `url` |
 | `slack.minSeverity` | `HIGH` | `LOW`, `MEDIUM`, `HIGH` or `CRITICAL` |
+| `slack.uiBaseUrl` | `""` | Public URL of the Heimdall UI; alerts link to it |
 | `scan.intervalMinutes` | `60` | Rescan cadence per digest |
 | `scan.cooldownSeconds` | `30` | Pause between consecutive scans |
 | `scan.timeoutMinutes` | `10` | Upper bound per scan |
@@ -287,6 +288,7 @@ Besides the standard controller-runtime metrics:
 | `--scan-concurrency` | | `1` | Inventory records reconciled in parallel; Trivy scans always run one at a time |
 | `--slack-webhook-url` | `HEIMDALL_SLACK_WEBHOOK` | | Slack incoming webhook URL; empty disables alerts |
 | `--min-severity` | `HEIMDALL_MIN_SEVERITY` | `HIGH` | Minimum severity for alerts |
+| `--ui-base-url` | `HEIMDALL_UI_BASE_URL` | | Heimdall UI URL for links in alerts; empty means no links |
 | `--trivy-cache-dir` | `TRIVY_CACHE_DIR` | `/var/cache/heimdall/trivy` | Trivy DB and cache |
 | `--trivy-offline` | `TRIVY_OFFLINE` | `false` | Skip DB updates (needs a pre-populated cache) |
 | `--ecr-enabled` | `HEIMDALL_ECR_ENABLED` | `false` | ECR credential provider |
@@ -299,7 +301,7 @@ Besides the standard controller-runtime metrics:
 
 ## Known limitations (v0.1)
 
-- **First scan alerts on everything.** When Heimdall is first installed, and whenever a new digest appears (for example after an image upgrade), all of that digest's findings at or above the minimum severity are sent. That's one Slack message per image, listing up to 10 findings.
+- **First scan alerts on everything.** When Heimdall is first installed, and whenever a new digest appears (for example after an image upgrade), all of that digest's findings at or above the minimum severity are sent. That's one Slack message per image, showing up to 8 package groups.
 - Pods deleted while Heimdall isn't running stay listed in their `ImageInventory` until another pod using the same digest changes.
 - Trivy's vulnerability DB is large: about 1.8 GB on disk, refreshed daily. Scanning Java images adds the Java DB, about 1.6 GB, refreshed every few days. Both are downloaded from `mirror.gcr.io` (falling back to `ghcr.io`), so Heimdall needs internet access, or a pre-populated cache plus `--trivy-offline`.
 - Only Slack is supported as an alert destination.

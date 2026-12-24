@@ -1,5 +1,9 @@
 // Package alert publishes new vulnerability findings to outbound notification
 // channels. The initial implementation targets Slack incoming webhooks.
+//
+// A message leads with what to do: findings are grouped by the package bump
+// that fixes them (findings without a fix are listed after), with the
+// affected workloads, the SLA deadline and links to the Heimdall UI.
 package alert
 
 import (
@@ -8,8 +12,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,9 +21,10 @@ import (
 
 // Alerter publishes an alert for a newly scanned image.
 type Alerter interface {
-	// Notify sends a notification for the given report. Implementations should
-	// de-duplicate findings they have already announced for the same digest.
-	Notify(ctx context.Context, report *scanner.Report) error
+	// Notify sends a notification for the given report. target says where the
+	// image runs. Implementations should de-duplicate findings they have
+	// already announced for the same digest.
+	Notify(ctx context.Context, report *scanner.Report, target Target) error
 }
 
 // Forgetter is implemented by alerters that also deduplicate findings
@@ -37,7 +40,7 @@ type Forgetter interface {
 type Noop struct{}
 
 // Notify implements Alerter.
-func (Noop) Notify(context.Context, *scanner.Report) error { return nil }
+func (Noop) Notify(context.Context, *scanner.Report, Target) error { return nil }
 
 // notifiedTTL is how long a vuln-id is suppressed after it was alerted.
 const notifiedTTL = 7 * 24 * time.Hour
@@ -59,6 +62,18 @@ type SlackAlerter struct {
 	// Username and IconEmoji override the Slack sender's identity.
 	Username  string
 	IconEmoji string
+
+	// UIBaseURL is the Heimdall UI root URL used for links. Empty means no
+	// links to the UI.
+	UIBaseURL string
+
+	// SLACritical and SLAHigh are the fix deadlines shown for fixable
+	// findings. Zero hides the deadline.
+	SLACritical time.Duration
+	SLAHigh     time.Duration
+
+	// Now is overridable for tests. Nil means time.Now.
+	Now func() time.Time
 
 	mu         sync.Mutex
 	notifiedAt map[string]time.Time // "digest:vulnID|package" -> when last alerted
@@ -82,12 +97,15 @@ func NewSlackAlerter(url string, min heimdallv1alpha1.Severity) Alerter {
 
 // Notify sends an alert for findings at or above MinSeverity that have not
 // been announced for this digest within the last notifiedTTL (7 days).
-func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report) error {
+func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report, target Target) error {
 	if report == nil {
 		return nil
 	}
 	threshold := scanner.SeverityRank(scannerSeverityFromAPI(s.MinSeverity))
 	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
 	// Collect new findings and update the TTL map under the lock.
 	var newOnes []scanner.Finding
 	s.mu.Lock()
@@ -113,7 +131,15 @@ func (s *SlackAlerter) Notify(ctx context.Context, report *scanner.Report) error
 		return nil
 	}
 
-	payload := buildPayload(report, newOnes, s.Channel, s.Username, s.IconEmoji)
+	payload := buildPayload(report, newOnes, target, format{
+		Channel:     s.Channel,
+		Username:    s.Username,
+		IconEmoji:   s.IconEmoji,
+		UIBaseURL:   s.UIBaseURL,
+		SLACritical: s.SLACritical,
+		SLAHigh:     s.SLAHigh,
+		Now:         now,
+	})
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal slack payload: %w", err)
@@ -149,90 +175,14 @@ func (s *SlackAlerter) Forget(digest, vulnID, pkg string) {
 	delete(s.notifiedAt, digest+":"+vulnID+"|"+pkg)
 }
 
-// slackPayload is the minimal subset of the Slack incoming webhook payload
-// used by this alerter.
+// slackPayload is the subset of the Slack incoming webhook payload used by
+// this alerter. Text is the notification fallback; Blocks is the message.
 type slackPayload struct {
-	Channel     string       `json:"channel,omitempty"`
-	Username    string       `json:"username,omitempty"`
-	IconEmoji   string       `json:"icon_emoji,omitempty"`
-	Text        string       `json:"text"`
-	Attachments []attachment `json:"attachments,omitempty"`
-}
-
-type attachment struct {
-	Color  string  `json:"color,omitempty"`
-	Title  string  `json:"title,omitempty"`
-	Text   string  `json:"text,omitempty"`
-	Fields []field `json:"fields,omitempty"`
-}
-
-type field struct {
-	Title string `json:"title"`
-	Value string `json:"value"`
-	Short bool   `json:"short"`
-}
-
-func buildPayload(r *scanner.Report, findings []scanner.Finding, channel, username, icon string) slackPayload {
-	critical, high, medium, low, _ := scanner.Summarize(findings)
-	// Sort findings by severity (desc) then vulnID.
-	sort.SliceStable(findings, func(i, j int) bool {
-		if scanner.SeverityRank(findings[i].Severity) != scanner.SeverityRank(findings[j].Severity) {
-			return scanner.SeverityRank(findings[i].Severity) > scanner.SeverityRank(findings[j].Severity)
-		}
-		return findings[i].VulnID < findings[j].VulnID
-	})
-
-	preview := findings
-	const maxPreview = 10
-	if len(preview) > maxPreview {
-		preview = preview[:maxPreview]
-	}
-	var lines []string
-	for _, f := range preview {
-		fix := f.FixedIn
-		if fix == "" {
-			fix = "no fix"
-		}
-		line := fmt.Sprintf("• `%s` *%s* %s@%s → %s", f.VulnID, f.Severity, f.PackageName, f.Version, fix)
-		if f.Suggested() {
-			line += fmt.Sprintf(" — _likely not affected_ (%s)", f.Assessment.Rule)
-		}
-		lines = append(lines, line)
-	}
-	if len(findings) > maxPreview {
-		lines = append(lines, fmt.Sprintf("…and %d more", len(findings)-maxPreview))
-	}
-
-	color := "warning"
-	if critical > 0 {
-		color = "danger"
-	}
-
-	header := fmt.Sprintf(":warning: *%s* — %d new findings (%d critical, %d high, %d medium, %d low)",
-		r.ImageRef, len(findings), critical, high, medium, low)
-
-	return slackPayload{
-		Channel:   channel,
-		Username:  username,
-		IconEmoji: icon,
-		Text:      header,
-		Attachments: []attachment{{
-			Color: color,
-			Title: fmt.Sprintf("Image digest %s", shortDigest(r.ImageDigest)),
-			Text:  strings.Join(lines, "\n"),
-			Fields: []field{
-				{Title: "Scanner", Value: r.Scanner + " " + r.ScannerVersion, Short: true},
-				{Title: "Scanned at", Value: r.GeneratedAt.Format(time.RFC3339), Short: true},
-			},
-		}},
-	}
-}
-
-func shortDigest(d string) string {
-	if strings.HasPrefix(d, "sha256:") && len(d) > 19 {
-		return d[:19] + "…"
-	}
-	return d
+	Channel   string  `json:"channel,omitempty"`
+	Username  string  `json:"username,omitempty"`
+	IconEmoji string  `json:"icon_emoji,omitempty"`
+	Text      string  `json:"text"`
+	Blocks    []block `json:"blocks,omitempty"`
 }
 
 func scannerSeverityFromAPI(s heimdallv1alpha1.Severity) scanner.Severity {

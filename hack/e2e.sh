@@ -126,6 +126,7 @@ helm upgrade --install heimdall chart/heimdall \
   --set image.tag="${IMAGE##*:}" \
   --set image.pullPolicy=IfNotPresent \
   --set slack.webhookUrl=http://webhook.e2e.svc:8080/ \
+  --set slack.uiBaseUrl=https://heimdall.e2e.example \
   --set scan.cooldownSeconds=2 \
   --set scan.intervalMinutes=60 \
   --wait --timeout 600s
@@ -157,8 +158,10 @@ log "Checking alert delivery"
 wait_for "Slack payload for $VULN_IMAGE" bash -c "kubectl -n e2e logs deploy/webhook | grep '^WEBHOOK' | grep -q '$VULN_IMAGE'"
 ALERT=$(kubectl -n e2e logs deploy/webhook | grep '^WEBHOOK' | grep -F "$VULN_IMAGE" | head -1)
 echo "${ALERT:0:300}"
-# The alert must name the image, say how many new findings there are, and list
-# real CVE ids with severities.
+# The alert must name the image, say how many new findings there are, say
+# where the image runs, link it to the UI, and list real CVE ids with
+# severities grouped by fix ("Bump `pkg` a → b") or as "No fix yet". The log
+# line is the raw JSON body, so < and > appear as \u003c and \u003e.
 assert_alert() {
   if ! grep -Fq -- "$1" <<<"$ALERT"; then
     echo "alert is missing $2 ($1)" >&2
@@ -166,11 +169,22 @@ assert_alert() {
     exit 1
   fi
 }
-assert_alert ":warning: *$VULN_IMAGE*" "the image header"
+assert_alert "$VULN_IMAGE: " "the image in the fallback text"
 assert_alert "new findings" "the finding count"
+assert_alert '"blocks":[' "Block Kit blocks"
+assert_alert "https://heimdall.e2e.example/images/sha256:" "the UI image link"
+assert_alert "e2e/vulnerable" "the workload running the image"
 assert_alert "CVE-" "a CVE id"
-if ! grep -Eq '\*(CRITICAL|HIGH)\*' <<<"$ALERT"; then
+if ! grep -Eq '\((CRITICAL|HIGH)\)' <<<"$ALERT"; then
   echo "alert lists no CRITICAL/HIGH finding" >&2
+  exit 1
+fi
+if ! grep -Eq '\*Bump `|\*No fix yet:\*' <<<"$ALERT"; then
+  echo "alert has no fix or no-fix group" >&2
+  exit 1
+fi
+if grep -Fq "Scanned at" <<<"$ALERT"; then
+  echo "alert still has the scanner footer" >&2
   exit 1
 fi
 

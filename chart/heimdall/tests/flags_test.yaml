@@ -83,6 +83,12 @@ tests:
       - contains: {path: "spec.template.spec.containers[0].args", content: --trivy-cache-dir=/cache}
       - contains: {path: "spec.template.spec.containers[0].args", content: --false-positive-mode=auto}
 
+  - it: passes the UI base URL to the alerter when set
+    set:
+      slack.uiBaseUrl: https://heimdall.example.com
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].args", content: --ui-base-url=https://heimdall.example.com}
+
   - it: omits the optional flags by default
     asserts:
       - notContains: {path: "spec.template.spec.containers[0].args", content: --trivy-offline=true}
