@@ -172,7 +172,7 @@ func (r *ImageScanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
-	newFindings, firstSeen, err := r.upsertReport(ctx, &inv, report)
+	newFindings, firstSeen, err := r.upsertReport(ctx, &inv, report, stale)
 	if err != nil {
 		return r.markError(ctx, &inv, fmt.Errorf("persist report: %w", err))
 	}
@@ -325,7 +325,7 @@ func (r *ImageScanReconciler) credentialProviderFor(ctx context.Context, inv *he
 // same workload announced (see priorFindings). firstSeen maps findingKey to
 // the first detection of findings that were already stored or carried over
 // from an earlier version (the SLA start).
-func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report) (newFindings []scanner.Finding, firstSeen map[string]time.Time, err error) {
+func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, rep *scanner.Report, stale bool) (newFindings []scanner.Finding, firstSeen map[string]time.Time, err error) {
 	report := &heimdallv1alpha1.VulnerabilityReport{}
 	report.Name = reportNameForDigest(inv.Spec.ImageDigest)
 	prior := r.priorFindings(ctx, inv)
@@ -358,7 +358,9 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 				}
 				firstSeen[k] = f.FirstSeen.Time
 			}
-			if !apiFindingRetired(f) {
+			// Retired and "likely not affected" findings were not announced:
+			// if they become actionable they are announced as new.
+			if !apiFindingRetired(f) && !apiFindingSuggested(f) {
 				announced[k] = f.FirstSeen
 			}
 		}
@@ -390,7 +392,10 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 				firstSeen[k] = t.Time
 			}
 		}
-		actionable := scanner.Actionable(rep.Findings)
+		// Only findings that need action now are announced. Those a
+		// false-positive rule suggests are not affected, and everything on a
+		// Stale image (not in use), go to the daily digest instead.
+		actionable := immediateFindings(rep.Findings, stale)
 		newFindings = newFindingsSince(actionable, announced)
 		if report.Annotations[alertPendingAnnotation] == "true" {
 			// An earlier alert was not delivered: announce everything again,
@@ -625,6 +630,27 @@ func countVerdicts(findings []scanner.Finding) (retired, suggested int) {
 // apiFindingRetired is scanner.Finding.Retired for a stored finding.
 func apiFindingRetired(f *heimdallv1alpha1.Finding) bool {
 	return f.Assessment != nil && f.Assessment.Applied && f.Assessment.Status == heimdallv1alpha1.AssessmentNotAffected
+}
+
+// apiFindingSuggested reports a stored finding with a NotAffected verdict that
+// is only a suggestion.
+func apiFindingSuggested(f *heimdallv1alpha1.Finding) bool {
+	return f.Assessment != nil && !f.Assessment.Applied && f.Assessment.Status == heimdallv1alpha1.AssessmentNotAffected
+}
+
+// immediateFindings returns the findings that are alerted as soon as they are
+// new: not retired, not suggested as not affected, and not on a Stale image.
+func immediateFindings(findings []scanner.Finding, stale bool) []scanner.Finding {
+	if stale {
+		return nil
+	}
+	out := make([]scanner.Finding, 0, len(findings))
+	for _, f := range findings {
+		if !f.Retired() && !f.Suggested() {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // newFindingsSince returns the findings whose key is not in existing.

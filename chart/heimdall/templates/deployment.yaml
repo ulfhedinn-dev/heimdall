@@ -64,6 +64,8 @@ spec:
             - --min-severity={{ .Values.slack.minSeverity }}
             - --alert-batch-quiet={{ .Values.slack.batch.quiet }}
             - --alert-batch-max-wait={{ .Values.slack.batch.maxWait }}
+            - --digest-time={{ .Values.slack.digest.time }}
+            - --digest-timezone={{ .Values.slack.digest.timezone }}
             {{- with .Values.slack.uiBaseUrl }}
             - {{ printf "--ui-base-url=%s" . | quote }}
             {{- end }}

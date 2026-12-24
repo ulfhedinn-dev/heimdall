@@ -592,14 +592,10 @@ func TestImageScanReconcilerHandlesVerdicts(t *testing.T) {
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	// The retired finding is not alerted; the suggested one still is.
-	if len(al.reports) != 1 || len(al.reports[0].Findings) != 2 {
+	// Neither the retired nor the suggested finding is alerted now; the
+	// suggested one goes to the daily digest.
+	if len(al.reports) != 1 || len(al.reports[0].Findings) != 1 || al.reports[0].Findings[0].VulnID != "CVE-1" {
 		t.Fatalf("alerts = %+v", al.reports)
-	}
-	for _, f := range al.reports[0].Findings {
-		if f.VulnID == "CVE-2" {
-			t.Fatalf("retired finding alerted: %+v", f)
-		}
 	}
 
 	var got heimdallv1alpha1.ImageInventory
@@ -638,14 +634,17 @@ func TestImageScanReconcilerHandlesVerdicts(t *testing.T) {
 		t.Fatalf("SLA findings = %d, want 2", n)
 	}
 
-	// Next scan: the evidence changed and CVE-2 is affected after all. It
-	// was never announced, so it is alerted now.
+	// Next scan: the evidence changed. CVE-2 is affected after all and
+	// CVE-3's suggestion is withdrawn. Neither was announced, so both are
+	// alerted now.
 	now = now.Add(2 * time.Hour)
 	as.verdicts["CVE-2"] = scanner.Assessment{Status: scanner.AssessmentAffected, Rule: "r1"}
+	delete(as.verdicts, "CVE-3")
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	if len(al.reports) != 2 || len(al.reports[1].Findings) != 1 || al.reports[1].Findings[0].VulnID != "CVE-2" {
+	if len(al.reports) != 2 || len(al.reports[1].Findings) != 2 ||
+		al.reports[1].Findings[0].VulnID != "CVE-2" || al.reports[1].Findings[1].VulnID != "CVE-3" {
 		t.Fatalf("flip alerts = %+v", al.reports[len(al.reports)-1])
 	}
 	if err := c.Get(ctx, req.NamespacedName, &got); err != nil {

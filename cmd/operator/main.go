@@ -12,6 +12,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"time"
+	_ "time/tzdata" // --digest-timezone works without zoneinfo in the image
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"go.uber.org/zap/zapcore"
@@ -62,6 +63,8 @@ type config struct {
 	uiBaseURL    string
 	batchQuiet   time.Duration
 	batchMaxWait time.Duration
+	digestTime   string
+	digestTZ     string
 
 	trivyCacheDir string
 	trivyOffline  bool
@@ -109,6 +112,8 @@ func parseFlags() config {
 	flag.StringVar(&cfg.minSeverity, "min-severity", envOrDefault("HEIMDALL_MIN_SEVERITY", "HIGH"), "Minimum severity for Slack alerts (LOW|MEDIUM|HIGH|CRITICAL).")
 	flag.DurationVar(&cfg.batchQuiet, "alert-batch-quiet", alert.DefaultBatchQuiet, "Batch Slack alerts: send one message once no new image has been queued for this long. 0 sends one message per image immediately.")
 	flag.DurationVar(&cfg.batchMaxWait, "alert-batch-max-wait", alert.DefaultBatchMaxWait, "Upper bound on how long a batched alert waits after its first image.")
+	flag.StringVar(&cfg.digestTime, "digest-time", envOrDefault("HEIMDALL_DIGEST_TIME", "08:00"), "Time of day (HH:MM) of the daily Slack digest: overdue and due-soon fixes, and new findings that are not alerted immediately. \"off\" disables it.")
+	flag.StringVar(&cfg.digestTZ, "digest-timezone", envOrDefault("HEIMDALL_DIGEST_TIMEZONE", "UTC"), "IANA time zone of --digest-time, e.g. Europe/Oslo.")
 	flag.StringVar(&cfg.uiBaseURL, "ui-base-url", envOrDefault("HEIMDALL_UI_BASE_URL", ""), "Public URL of the Heimdall UI (e.g. https://heimdall.example.com). Alerts link to it; empty means no links.")
 
 	flag.StringVar(&cfg.trivyCacheDir, "trivy-cache-dir", envOrDefault("TRIVY_CACHE_DIR", "/var/cache/heimdall/trivy"), "Trivy cache directory.")
@@ -207,6 +212,17 @@ func main() {
 	minSev := heimdallv1alpha1.Severity(cfg.minSeverity)
 	alerter := alert.NewSlackAlerter(cfg.slackWebhook, minSev)
 	var batcher *alert.Batcher
+	slackAlerter, _ := alerter.(*alert.SlackAlerter)
+	digestHour, digestMinute, digestOn, err := controller.ParseDigestTime(cfg.digestTime)
+	if err != nil {
+		setupLog.Error(err, "--digest-time")
+		os.Exit(1)
+	}
+	digestLoc, err := time.LoadLocation(cfg.digestTZ)
+	if err != nil {
+		setupLog.Error(err, "--digest-timezone")
+		os.Exit(1)
+	}
 	if s, ok := alerter.(*alert.SlackAlerter); ok {
 		s.UIBaseURL = cfg.uiBaseURL
 		s.SLACritical = cfg.slaCritical
@@ -272,6 +288,19 @@ func main() {
 	if err := scanReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up ImageScanReconciler")
 		os.Exit(1)
+	}
+	if slackAlerter != nil && digestOn {
+		if err := mgr.Add(&controller.DigestRunner{
+			Client:    mgr.GetClient(),
+			Slack:     slackAlerter,
+			Hour:      digestHour,
+			Minute:    digestMinute,
+			Location:  digestLoc,
+			Staleness: scanReconciler.Staleness,
+		}); err != nil {
+			setupLog.Error(err, "add daily digest")
+			os.Exit(1)
+		}
 	}
 	if batcher != nil {
 		batcher.OnDelivered = scanReconciler.MarkDelivered

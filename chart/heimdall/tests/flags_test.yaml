@@ -32,6 +32,8 @@ tests:
             - --min-severity=HIGH
             - --alert-batch-quiet=2m
             - --alert-batch-max-wait=10m
+            - --digest-time=08:00
+            - --digest-timezone=UTC
             - --trivy-cache-dir=/var/cache/heimdall/trivy
             - --false-positive-mode=suggest
 
@@ -92,6 +94,14 @@ tests:
     asserts:
       - contains: {path: "spec.template.spec.containers[0].args", content: --alert-batch-quiet=0s}
       - contains: {path: "spec.template.spec.containers[0].args", content: --alert-batch-max-wait=5m}
+
+  - it: maps the daily digest settings
+    set:
+      slack.digest.time: "off"
+      slack.digest.timezone: Europe/Oslo
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].args", content: --digest-time=off}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --digest-timezone=Europe/Oslo}
 
   - it: passes the UI base URL to the alerter when set
     set:
