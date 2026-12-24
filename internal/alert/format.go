@@ -221,14 +221,23 @@ func describeGroup(g *group, f format) string {
 	} else {
 		fmt.Fprintf(&b, "*No fix yet:* %s %s · %s", pkg, esc(g.version), cveList(g.findings))
 	}
+	suggested := 0
 	for _, fd := range g.findings {
-		if fd.Suggested() {
-			rule := ""
-			if fd.Assessment != nil && fd.Assessment.Rule != "" {
-				rule = " (" + esc(fd.Assessment.Rule) + ")"
-			}
-			fmt.Fprintf(&b, "\n_%s likely not affected_%s", esc(fd.VulnID), rule)
+		if !fd.Suggested() {
+			continue
 		}
+		suggested++
+		if suggested > maxCVEsPerGroup {
+			continue
+		}
+		rule := ""
+		if fd.Assessment != nil && fd.Assessment.Rule != "" {
+			rule = " (" + esc(fd.Assessment.Rule) + ")"
+		}
+		fmt.Fprintf(&b, "\n_%s likely not affected_%s", esc(fd.VulnID), rule)
+	}
+	if extra := suggested - maxCVEsPerGroup; extra > 0 {
+		fmt.Fprintf(&b, "\n_+%d more likely not affected_", extra)
 	}
 	return b.String()
 }
@@ -254,7 +263,7 @@ func describeDeadline(d, now time.Time) string {
 		return fmt.Sprintf(":rotating_light: *Overdue by %d %s*", days, plural(days, "day", "days"))
 	}
 	layout := "Jan 2"
-	if d.Year() != now.Year() {
+	if d.UTC().Year() != now.UTC().Year() {
 		layout = "Jan 2, 2006"
 	}
 	return "Fix by " + d.UTC().Format(layout)

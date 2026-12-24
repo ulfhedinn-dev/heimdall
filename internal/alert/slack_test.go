@@ -365,3 +365,33 @@ func TestSectionTruncatesLongText(t *testing.T) {
 		t.Error("truncation split a rune")
 	}
 }
+
+func TestBuildPayloadCapsSuggestedLines(t *testing.T) {
+	var findings []scanner.Finding
+	for i := 0; i < 8; i++ {
+		findings = append(findings, scanner.Finding{
+			VulnID: "CVE-" + string(rune('A'+i)), Severity: scanner.SeverityHigh, PackageName: "pgjdbc", Version: "1",
+			Assessment: &scanner.Assessment{Status: scanner.AssessmentNotAffected, Rule: "r"},
+		})
+	}
+	text := messageText(buildPayload(testReport(), findings, Target{}, format{}))
+	if n := strings.Count(text, " likely not affected_ (r)"); n != maxCVEsPerGroup {
+		t.Errorf("suggested lines = %d, want %d: %q", n, maxCVEsPerGroup, text)
+	}
+	if !strings.Contains(text, "_+3 more likely not affected_") {
+		t.Errorf("missing overflow: %q", text)
+	}
+}
+
+func TestDescribeDeadlineYearInUTC(t *testing.T) {
+	// 23:30 on Dec 31 in UTC-5 is already Jan 1 in UTC: same year as a
+	// January deadline, so no year is shown.
+	now := time.Date(2026, 12, 31, 23, 30, 0, 0, time.FixedZone("EST", -5*3600))
+	d := time.Date(2027, 1, 20, 0, 0, 0, 0, time.UTC)
+	if got := describeDeadline(d, now); got != "Fix by Jan 20" {
+		t.Errorf("got %q", got)
+	}
+	if got := describeDeadline(d, now.Add(-24*time.Hour)); got != "Fix by Jan 20, 2027" {
+		t.Errorf("got %q", got)
+	}
+}
