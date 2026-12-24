@@ -44,9 +44,12 @@ type Batcher struct {
 	Quiet   time.Duration
 	MaxWait time.Duration
 
-	// OnDelivered is called after Slack accepted a message, with the digests
-	// it covered. It is called without the Batcher's lock held.
-	OnDelivered func(ctx context.Context, digests []string)
+	// OnDelivered is called after Slack accepted a message, with the scans
+	// it covered. It is called without the Batcher's lock held, so a newer
+	// scan of the same digest may already be pending: compare GeneratedAt.
+	OnDelivered func(ctx context.Context, delivered []Delivery)
+	// OnSent is called once per message Slack accepted.
+	OnSent func()
 	// OnFailed is called after a failed post, with the digests still queued.
 	OnFailed func(err error, digests []string)
 
@@ -57,6 +60,13 @@ type Batcher struct {
 	failures int
 	retryAt  time.Time
 	wake     chan struct{}
+}
+
+// Delivery identifies a delivered scan: the digest and the scan time of the
+// report whose findings were sent.
+type Delivery struct {
+	Digest      string
+	GeneratedAt time.Time
 }
 
 // NewBatcher returns a Batcher with the default windows.
@@ -221,11 +231,11 @@ func (b *Batcher) Flush(ctx context.Context) error {
 		b.Slack.markNotified(it.report.ImageDigest, it.findings, now)
 	}
 	// Drop what was sent, unless a newer scan replaced it during the post.
-	var delivered []string
+	var delivered []Delivery
 	for d, it := range sent {
 		if cur, ok := b.queue[d]; ok && cur.report == it.report {
 			delete(b.queue, d)
-			delivered = append(delivered, d)
+			delivered = append(delivered, Delivery{Digest: d, GeneratedAt: it.report.GeneratedAt})
 		}
 	}
 	b.failures = 0
@@ -234,7 +244,10 @@ func (b *Batcher) Flush(ctx context.Context) error {
 		b.first, b.last = now, now
 	}
 	b.mu.Unlock()
-	sort.Strings(delivered)
+	sort.Slice(delivered, func(i, j int) bool { return delivered[i].Digest < delivered[j].Digest })
+	if len(items) > 0 && b.OnSent != nil {
+		b.OnSent()
+	}
 	if len(delivered) > 0 && b.OnDelivered != nil {
 		b.OnDelivered(ctx, delivered)
 	}

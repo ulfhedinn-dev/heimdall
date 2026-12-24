@@ -28,7 +28,11 @@ type deliveries struct {
 
 func (d *deliveries) attach(b *Batcher) {
 	d.done = make(chan struct{}, 10)
-	b.OnDelivered = func(_ context.Context, ds []string) {
+	b.OnDelivered = func(_ context.Context, dl []Delivery) {
+		var ds []string
+		for _, x := range dl {
+			ds = append(ds, x.Digest)
+		}
 		d.mu.Lock()
 		d.delivered = append(d.delivered, ds)
 		d.mu.Unlock()

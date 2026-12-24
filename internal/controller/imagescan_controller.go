@@ -402,6 +402,9 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 				report.Annotations = map[string]string{}
 			}
 			report.Annotations[alertPendingAnnotation] = "true"
+			// Which scan set the marker: a batched delivery of an older scan
+			// must not clear the marker of a newer one (MarkDelivered).
+			report.Annotations[alertPendingScanAnnotation] = rep.GeneratedAt.UTC().Format(time.RFC3339Nano)
 		}
 		stored, dropped := capFindings(rep.Findings, maxStoredFindings)
 		report.Spec.Findings = toAPIFindings(stored, existing)
@@ -437,18 +440,37 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 	return newFindings, firstSeen, r.Status().Update(ctx, report)
 }
 
-// MarkDelivered clears the alert-pending marker of the reports for the given
-// digests. The batcher calls it after Slack accepted a batched message.
-func (r *ImageScanReconciler) MarkDelivered(ctx context.Context, digests []string) {
+// MarkDelivered clears the alert-pending marker of the delivered reports.
+// The batcher calls it after Slack accepted a batched message. A marker set
+// by a newer scan than the one delivered (its findings were queued again, or
+// are about to be) is left alone.
+func (r *ImageScanReconciler) MarkDelivered(ctx context.Context, delivered []alert.Delivery) {
 	logger := log.FromContext(ctx)
-	alertsTotal.WithLabelValues("sent").Inc()
-	for _, d := range digests {
-		inv := &heimdallv1alpha1.ImageInventory{Spec: heimdallv1alpha1.ImageInventorySpec{ImageDigest: d}}
-		if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error { return r.clearAlertPending(ctx, inv) }); err != nil {
-			logger.Error(err, "clear alert-pending annotation after batched delivery", "digest", d)
+	for _, d := range delivered {
+		token := d.GeneratedAt.UTC().Format(time.RFC3339Nano)
+		err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+			var report heimdallv1alpha1.VulnerabilityReport
+			if err := r.Get(ctx, types.NamespacedName{Name: reportNameForDigest(d.Digest)}, &report); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if _, ok := report.Annotations[alertPendingAnnotation]; !ok {
+				return nil
+			}
+			if scan, ok := report.Annotations[alertPendingScanAnnotation]; ok && scan != token {
+				return nil // a newer scan is pending
+			}
+			patch := client.MergeFromWithOptions(report.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			clearPendingAnnotations(&report)
+			return r.Patch(ctx, &report, patch)
+		})
+		if err != nil {
+			logger.Error(err, "clear alert-pending annotation after batched delivery", "digest", d.Digest)
 		}
 	}
 }
+
+// AlertSent counts a batched message Slack accepted.
+func (r *ImageScanReconciler) AlertSent() { alertsTotal.WithLabelValues("sent").Inc() }
 
 // AlertFailed records a failed batched post. The batcher retries it.
 func (r *ImageScanReconciler) AlertFailed(err error, digests []string) {
@@ -459,6 +481,10 @@ func (r *ImageScanReconciler) AlertFailed(err error, digests []string) {
 // alertPendingAnnotation marks a VulnerabilityReport whose new findings were
 // stored but not yet delivered to the alerter.
 const alertPendingAnnotation = "heimdall.ulfhedinn.dev/alert-pending"
+
+// alertPendingScanAnnotation records the scan time (RFC 3339) of the report
+// that set alertPendingAnnotation.
+const alertPendingScanAnnotation = "heimdall.ulfhedinn.dev/alert-pending-scan"
 
 // Bookkeeping for retrying a failed alert with exponential backoff.
 const (
@@ -545,10 +571,15 @@ func (r *ImageScanReconciler) clearAlertPending(ctx context.Context, inv *heimda
 		return nil
 	}
 	patch := client.MergeFrom(report.DeepCopy())
+	clearPendingAnnotations(&report)
+	return r.Patch(ctx, &report, patch)
+}
+
+func clearPendingAnnotations(report *heimdallv1alpha1.VulnerabilityReport) {
 	delete(report.Annotations, alertPendingAnnotation)
+	delete(report.Annotations, alertPendingScanAnnotation)
 	delete(report.Annotations, alertAttemptsAnnotation)
 	delete(report.Annotations, alertLastAttemptAnnotation)
-	return r.Patch(ctx, &report, patch)
 }
 
 // maxStoredFindings keeps a VulnerabilityReport well below etcd's ~1.5 MiB

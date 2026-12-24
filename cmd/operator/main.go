@@ -276,6 +276,7 @@ func main() {
 	if batcher != nil {
 		batcher.OnDelivered = scanReconciler.MarkDelivered
 		batcher.OnFailed = scanReconciler.AlertFailed
+		batcher.OnSent = scanReconciler.AlertSent
 		if err := mgr.Add(batcher); err != nil {
 			setupLog.Error(err, "add alert batcher")
 			os.Exit(1)
