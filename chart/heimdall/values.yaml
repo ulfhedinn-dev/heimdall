@@ -101,6 +101,12 @@ slack:
   # Public URL of the Heimdall UI (e.g. https://heimdall.example.com). Alerts
   # link each image to its page there. Empty: no links.
   uiBaseUrl: ""
+  # Batch alerts into one Slack message for the whole cluster: it is sent
+  # once no new image has been queued for `quiet`, and at most `maxWait`
+  # after the first one. quiet: 0s sends one message per image immediately.
+  batch:
+    quiet: 2m
+    maxWait: 10m
 
 scan:
   # How frequently to rescan each unique image digest.

@@ -30,6 +30,8 @@ tests:
             - --sla-high=720h
             - --gcr-enabled=true
             - --min-severity=HIGH
+            - --alert-batch-quiet=2m
+            - --alert-batch-max-wait=10m
             - --trivy-cache-dir=/var/cache/heimdall/trivy
             - --false-positive-mode=suggest
 
@@ -82,6 +84,14 @@ tests:
       - contains: {path: "spec.template.spec.containers[0].args", content: --min-severity=CRITICAL}
       - contains: {path: "spec.template.spec.containers[0].args", content: --trivy-cache-dir=/cache}
       - contains: {path: "spec.template.spec.containers[0].args", content: --false-positive-mode=auto}
+
+  - it: maps the alert batch windows
+    set:
+      slack.batch.quiet: 0s
+      slack.batch.maxWait: 5m
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].args", content: --alert-batch-quiet=0s}
+      - contains: {path: "spec.template.spec.containers[0].args", content: --alert-batch-max-wait=5m}
 
   - it: passes the UI base URL to the alerter when set
     set:

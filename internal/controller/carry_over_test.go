@@ -2,7 +2,10 @@ package controller
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
+	"github.com/ulfhedinn-dev/heimdall/internal/alert"
 	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
 )
 
@@ -238,5 +242,129 @@ func TestUpgradeCarryOverSurvivesAlertRetry(t *testing.T) {
 	al.mu.Unlock()
 	if n != 3 {
 		t.Fatalf("alerts = %d, want 3 (failed, retry, withdrawn verdict)", n)
+	}
+}
+
+// With a batching alerter the report stays alert-pending until the batch is
+// delivered, the reconciler doesn't rescan to retry while it is queued, and
+// delivery clears the marker.
+func TestBatchedAlertClearsPendingOnDelivery(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	posts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		mu.Lock()
+		posts++
+		mu.Unlock()
+	}))
+	defer srv.Close()
+
+	inv := testInventory(1)
+	c := newClient(t, inv)
+	sc := &fakeScanner{findings: []scanner.Finding{{VulnID: "CVE-1", Severity: scanner.SeverityCritical, PackageName: "openssl"}}}
+	b := alert.NewBatcher(alert.NewSlackAlerter(srv.URL, heimdallv1alpha1.SeverityHigh).(*alert.SlackAlerter))
+	now := time.Now()
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Alerter: b, Interval: time.Hour, Clock: func() time.Time { return now }}
+	b.OnDelivered = r.MarkDelivered
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: inv.Name}}
+
+	pending := func() bool {
+		t.Helper()
+		var rep heimdallv1alpha1.VulnerabilityReport
+		if err := c.Get(ctx, types.NamespacedName{Name: reportNameForDigest(digestA)}, &rep); err != nil {
+			t.Fatal(err)
+		}
+		return rep.Annotations[alertPendingAnnotation] == "true"
+	}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if !pending() || !b.Queued(digestA) {
+		t.Fatalf("pending=%v queued=%v, want both", pending(), b.Queued(digestA))
+	}
+	// Queued: a reconcile before the scan interval doesn't rescan.
+	now = now.Add(5 * time.Minute)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if sc.calls != 1 {
+		t.Fatalf("rescanned while queued: calls=%d", sc.calls)
+	}
+
+	if err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	n := posts
+	mu.Unlock()
+	if n != 1 || pending() || b.Queued(digestA) {
+		t.Fatalf("posts=%d pending=%v queued=%v", n, pending(), b.Queued(digestA))
+	}
+
+	// Next interval: the same finding is not queued again, and no marker
+	// is left behind.
+	now = now.Add(2 * time.Hour)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if sc.calls != 2 || pending() || b.Queued(digestA) {
+		t.Fatalf("calls=%d pending=%v queued=%v", sc.calls, pending(), b.Queued(digestA))
+	}
+}
+
+// Review of #54, finding 1: delivery of an older batch must not clear the
+// pending marker that a newer scan of the same digest set in the meantime.
+func TestBatchedDeliveryKeepsNewerScansMarker(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	inv := testInventory(1)
+	c := newClient(t, inv)
+	sc := &fakeScanner{findings: []scanner.Finding{{VulnID: "CVE-1", Severity: scanner.SeverityCritical, PackageName: "openssl"}}}
+	b := alert.NewBatcher(alert.NewSlackAlerter(srv.URL, heimdallv1alpha1.SeverityHigh).(*alert.SlackAlerter))
+	now := time.Now()
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Alerter: b, Interval: time.Hour, Clock: func() time.Time { return now }}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: inv.Name}}
+	pending := func() bool {
+		t.Helper()
+		var rep heimdallv1alpha1.VulnerabilityReport
+		if err := c.Get(ctx, types.NamespacedName{Name: reportNameForDigest(digestA)}, &rep); err != nil {
+			t.Fatal(err)
+		}
+		return rep.Annotations[alertPendingAnnotation] == "true"
+	}
+
+	raced := false
+	b.OnDelivered = func(ctx context.Context, dl []alert.Delivery) {
+		if !raced {
+			// The gap between the batcher dropping the item and clearing
+			// the marker: a rescan finds a new CVE and queues it.
+			raced = true
+			now = now.Add(2 * time.Hour)
+			sc.findings = append(sc.findings, scanner.Finding{VulnID: "CVE-2", Severity: scanner.SeverityHigh, PackageName: "zlib"})
+			time.Sleep(time.Millisecond) // a distinct scan time
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.MarkDelivered(ctx, dl)
+	}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pending() || !b.Queued(digestA) {
+		t.Fatalf("newer scan's marker cleared: pending=%v queued=%v", pending(), b.Queued(digestA))
+	}
+	if err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pending() || b.Queued(digestA) {
+		t.Fatalf("after delivering the newer scan: pending=%v queued=%v", pending(), b.Queued(digestA))
 	}
 }
