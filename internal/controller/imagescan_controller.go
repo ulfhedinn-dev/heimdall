@@ -345,10 +345,19 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 		// image in the same workload already announced are carried over: they
 		// are not announced again and keep their first detection, so an
 		// upgrade that doesn't fix them doesn't restart their SLA.
+		//
+		// carried holds every finding an earlier version announced, except
+		// those this report itself retired (a withdrawn verdict is announced
+		// again). It includes findings carried by an earlier scan of this
+		// digest, so a retry after a failed alert doesn't announce them.
 		carried := make(map[string]*metav1.Time, len(prior))
 		for k, t := range prior {
-			if _, ok := existing[k]; ok {
-				continue
+			if _, stored := existing[k]; stored {
+				if _, wasAnnounced := announced[k]; !wasAnnounced {
+					continue // retired in this report
+				}
+				carried[k] = t
+				continue // stored: keeps its own firstSeen
 			}
 			carried[k] = t
 			announced[k] = t

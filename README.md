@@ -302,6 +302,7 @@ Besides the standard controller-runtime metrics:
 ## Known limitations (v0.1)
 
 - **First scan alerts on everything.** When Heimdall is first installed, and whenever a new digest appears outside a workload that already ran the same repository, all of that digest's findings at or above the minimum severity are sent. That's one Slack message per image, showing up to 8 package groups.
+- **Upgrade carry-over is a heuristic.** When neither version's top-level owner is known (bare pods), two different apps built from the same image repository in one namespace count as the same workload, so a finding announced for one isn't alerted for the other. Findings stored while alerts were disabled (no Slack webhook) count as announced: enabling alerts later doesn't announce them for that digest or its upgrades. Both are visible in the UI and the metrics.
 - Pods deleted while Heimdall isn't running stay listed in their `ImageInventory` until another pod using the same digest changes.
 - Trivy's vulnerability DB is large: about 1.8 GB on disk, refreshed daily. Scanning Java images adds the Java DB, about 1.6 GB, refreshed every few days. Both are downloaded from `mirror.gcr.io` (falling back to `ghcr.io`), so Heimdall needs internet access, or a pre-populated cache plus `--trivy-offline`.
 - Only Slack is supported as an alert destination.

@@ -166,3 +166,77 @@ func TestPriorFindingsKeepsEarliestFirstSeen(t *testing.T) {
 		t.Errorf("no repository: prior = %v", prior)
 	}
 }
+
+// A Slack outage during an upgrade must not turn the retry into a re-alert
+// of the carried findings. A finding retired on the new digest whose verdict
+// is later withdrawn is still announced again.
+func TestUpgradeCarryOverSurvivesAlertRetry(t *testing.T) {
+	ctx := context.Background()
+	old := metav1.NewTime(time.Now().Add(-20 * 24 * time.Hour).Truncate(time.Second))
+	deploy := &heimdallv1alpha1.WorkloadRef{Kind: "Deployment", Namespace: "web", Name: "api", UID: "d1"}
+	prev := repoInventory("img-old", digestA, deploy, "web")
+	cur := repoInventory("img-new", digestB, deploy, "web")
+	c := newClient(t, prev, cur, priorReport(digestA, false,
+		heimdallv1alpha1.Finding{VulnID: "CVE-1", Severity: heimdallv1alpha1.SeverityHigh, PackageName: "openssl", FirstSeen: &old},
+		heimdallv1alpha1.Finding{VulnID: "CVE-2", Severity: heimdallv1alpha1.SeverityHigh, PackageName: "zlib", FirstSeen: &old},
+	))
+	sc := &fakeScanner{findings: []scanner.Finding{
+		{VulnID: "CVE-1", Severity: scanner.SeverityHigh, PackageName: "openssl"},
+		{VulnID: "CVE-2", Severity: scanner.SeverityHigh, PackageName: "zlib"},
+		{VulnID: "CVE-3", Severity: scanner.SeverityCritical, PackageName: "libxml2"},
+	}}
+	as := &fakeAssessor{verdicts: map[string]scanner.Assessment{}}
+	al := &flakyAlerter{fail: true}
+	now := time.Now()
+	r := &ImageScanReconciler{Client: c, Scheme: c.Scheme(), Scanner: sc, Assessor: as, Alerter: al, Interval: time.Hour, Clock: func() time.Time { return now }}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: cur.Name}}
+	reconcile := func() {
+		t.Helper()
+		now = now.Add(2 * time.Hour) // past the scan interval and any backoff
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := func() []string {
+		al.mu.Lock()
+		defer al.mu.Unlock()
+		if len(al.reports) == 0 {
+			return nil
+		}
+		var ids []string
+		for _, f := range al.reports[len(al.reports)-1].Findings {
+			ids = append(ids, f.VulnID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	// CVE-2 is retired on the new digest from the start.
+	as.verdicts["CVE-2"] = scanner.Assessment{Status: scanner.AssessmentNotAffected, Applied: true, Rule: "r"}
+	reconcile() // Slack down: only CVE-3 was attempted
+	if got := last(); len(got) != 1 || got[0] != "CVE-3" {
+		t.Fatalf("first attempt = %v, want [CVE-3]", got)
+	}
+	al.mu.Lock()
+	al.fail = false
+	al.mu.Unlock()
+	reconcile() // retry: still only CVE-3
+	if got := last(); len(got) != 1 || got[0] != "CVE-3" {
+		t.Fatalf("retry = %v, want [CVE-3]", got)
+	}
+
+	// Withdrawing CVE-2's verdict on the new digest announces it, even
+	// though the old digest announced it.
+	delete(as.verdicts, "CVE-2")
+	reconcile()
+	if got := last(); len(got) != 1 || got[0] != "CVE-2" {
+		t.Fatalf("after withdrawn verdict = %v, want [CVE-2]", got)
+	}
+	reconcile()
+	al.mu.Lock()
+	n := len(al.reports)
+	al.mu.Unlock()
+	if n != 3 {
+		t.Fatalf("alerts = %d, want 3 (failed, retry, withdrawn verdict)", n)
+	}
+}
