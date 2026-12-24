@@ -291,12 +291,15 @@ func main() {
 	}
 	if slackAlerter != nil && digestOn {
 		if err := mgr.Add(&controller.DigestRunner{
-			Client:    mgr.GetClient(),
-			Slack:     slackAlerter,
-			Hour:      digestHour,
-			Minute:    digestMinute,
-			Location:  digestLoc,
-			Staleness: scanReconciler.Staleness,
+			Client:         mgr.GetClient(),
+			Slack:          slackAlerter,
+			Hour:           digestHour,
+			Minute:         digestMinute,
+			Location:       digestLoc,
+			Staleness:      scanReconciler.Staleness,
+			State:          mgr.GetClient(),
+			StateReader:    mgr.GetAPIReader(),
+			StateNamespace: operatorNamespace(),
 		}); err != nil {
 			setupLog.Error(err, "add daily digest")
 			os.Exit(1)
@@ -395,4 +398,18 @@ func envTrue(key string) bool {
 		return true
 	}
 	return false
+}
+
+// operatorNamespace is the namespace Heimdall runs in: POD_NAMESPACE (set by
+// the chart), else the service account's namespace, else "heimdall".
+func operatorNamespace() string {
+	if ns := os.Getenv("POD_NAMESPACE"); ns != "" {
+		return ns
+	}
+	if b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+		if ns := strings.TrimSpace(string(b)); ns != "" {
+			return ns
+		}
+	}
+	return "heimdall"
 }

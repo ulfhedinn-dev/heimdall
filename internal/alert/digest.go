@@ -35,8 +35,9 @@ type Digest struct {
 	// no longer in use. They are not alerted immediately.
 	Stale []DigestImage
 
-	// Totals over images in use (Active or Idle).
-	OpenFixable, OpenNoFix, Images int
+	// Totals over images in use (Active or Idle). Likely-not-affected
+	// findings are counted separately, not as fixable or no fix.
+	OpenFixable, OpenNoFix, OpenLikelyNotAffected, Images int
 	// Window is the period the "new" sections cover, for the header.
 	Window time.Duration
 }
@@ -88,8 +89,12 @@ func buildDigestPayload(d Digest, f format) slackPayload {
 	}
 	title := ":calendar: Heimdall daily digest"
 	text := title + ": " + strings.Join(parts, ", ")
-	head := fmt.Sprintf("*%s* · %s\nOpen on images in use: %d fixable, %d no fix yet, across %d %s.",
-		title, strings.Join(parts, ", "), d.OpenFixable, d.OpenNoFix, d.Images, plural(d.Images, "image", "images"))
+	open := fmt.Sprintf("%d fixable, %d no fix yet", d.OpenFixable, d.OpenNoFix)
+	if d.OpenLikelyNotAffected > 0 {
+		open += fmt.Sprintf(", %d likely not affected", d.OpenLikelyNotAffected)
+	}
+	head := fmt.Sprintf("*%s* · %s\nOpen on images in use: %s, across %d %s.",
+		title, strings.Join(parts, ", "), open, d.Images, plural(d.Images, "image", "images"))
 	blocks := []block{section(head)}
 
 	window := "since the last digest"
@@ -113,15 +118,20 @@ func buildDigestPayload(d Digest, f format) slackPayload {
 			items = append(items, batchItem{report: im.Report, findings: im.Findings, target: im.Target})
 		}
 		groups, _ := groupBatch(items, f)
+		// Whole groups only, so a cut never lands inside a link.
 		lines := []string{sec.title}
-		shown := groups
-		if len(shown) > maxDigestGroups {
-			shown = shown[:maxDigestGroups]
+		size := len(sec.title)
+		shown := 0
+		for _, g := range groups {
+			line := describeGroup(g, f) + "\n" + describeImages(g.images)
+			if shown == maxDigestGroups || size+len(line)+2 > maxSectionText-200 {
+				break
+			}
+			lines = append(lines, line)
+			size += len(line) + 2
+			shown++
 		}
-		for _, g := range shown {
-			lines = append(lines, describeGroup(g, f)+"\n"+describeImages(g.images))
-		}
-		if hidden := len(groups) - len(shown); hidden > 0 {
+		if hidden := len(groups) - shown; hidden > 0 {
 			lines = append(lines, fmt.Sprintf("_+%d more %s_", hidden, plural(hidden, "package", "packages")))
 		}
 		blocks = append(blocks, section(strings.Join(lines, "\n\n")))
