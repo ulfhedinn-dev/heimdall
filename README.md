@@ -227,6 +227,10 @@ Rules shipped:
 | Rule | CVE | Rules out |
 | --- | --- | --- |
 | `pgjdbc-CVE-2026-134842` | CVE-2026-134842, `org.postgresql:postgresql` < 42.7.15 (SQL injection) | `preferQueryMode=simple`: no `preferQueryMode` / `PREFER_QUERY_MODE` in the application's files, classes or pod config |
+| `platform-CVE-2026-31789` | CVE-2026-31789, OpenSSL (`libcrypto3`, `libssl3`, `libssl3t64`, `openssl`): heap overflow on 32-bit platforms only | every node a pod runs on reports a 64-bit architecture, the image resolved for that node's platform (not the index) has a 64-bit config architecture, and every `libcrypto.so*`/`libssl.so*` in it is ELFCLASS64. Any 32-bit signal (an armhf image on an arm64 node) is Affected; an unresolved node, platform or library is Unknown |
+| `platform-CVE-2026-39836` | CVE-2026-39836, Go `stdlib` `net`: panic on a NUL byte on Windows only | every node and the image resolved for its platform are the same, non-Windows OS |
+
+Platform rules read each pod's Node (`nodes: get`, on demand) and need the image for the node's platform in the registry. The affected platforms are a reviewed table in `internal/evidence/platform.go`, each entry with its advisory link.
 
 Cost:
 - An image is pulled a second time, once per digest and operator restart, and only when one of its findings is covered by a rule.

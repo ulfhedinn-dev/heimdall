@@ -25,6 +25,10 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get]
+  # Platform rules read the node of each pod (architecture, OS), on demand.
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get]
   {{- end }}
   - apiGroups: ["heimdall.ulfhedinn.dev"]
     resources:
