@@ -219,7 +219,7 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 		// spec.workloads lists the top-level owners running the image now,
 		// not the Jobs and ReplicaSets under them.
 		legacy = inv.Spec.Workloads
-		if owner != nil {
+		if owner != nil && !isBarePod(*owner) {
 			inv.Spec.Workloads = upsertWorkloadRef(inv.Spec.Workloads, *owner)
 		}
 		inv.Spec.Workloads, _ = collapseWorkloads(inv.Spec.Workloads)
@@ -274,7 +274,7 @@ func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdall
 	}
 	// A less specific owner (the parent could not be read, for example because
 	// the Job was already garbage collected) must not replace a recorded one.
-	if owner != nil && (inv.Status.LastSeenWorkload == nil || (ownerComplete && *inv.Status.LastSeenWorkload != *owner)) {
+	if owner != nil && !isBarePod(*owner) && (inv.Status.LastSeenWorkload == nil || (ownerComplete && *inv.Status.LastSeenWorkload != *owner)) {
 		inv.Status.LastSeenWorkload = owner
 		changed = true
 	}
@@ -286,9 +286,17 @@ func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdall
 		if !ownerComplete {
 			ref, inferred = inferTopOwner(ref)
 		}
-		var c bool
-		inv.Status.Owners, c = recordOwner(inv.Status.Owners, ref, inferred, now, now)
-		changed = changed || c
+		if !isBarePod(ref) || !hasRealOwner(inv.Status.Owners) {
+			var c bool
+			inv.Status.Owners, c = recordOwner(inv.Status.Owners, ref, inferred, now, now)
+			changed = changed || c
+			if !isBarePod(ref) {
+				// A real owner explains the image; drop the stand-ins.
+				var d bool
+				inv.Status.Owners, d = dropBarePods(inv.Status.Owners)
+				changed = changed || d
+			}
+		}
 	}
 	if len(legacy) > 0 {
 		// An inventory from before owners were kept: carry over what it recorded.
@@ -604,6 +612,16 @@ var ownerKinds = map[string]schema.GroupVersionKind{
 	"ReplicaSet": {Group: "apps", Version: "v1", Kind: "ReplicaSet"},
 }
 
+// podKind is the owner kind recorded for a pod that has no controller.
+const podKind = "Pod"
+
+// isBarePod reports whether an owner is a pod standing in for a missing
+// controller. Such owners only fill status.owners when the image has no real
+// owner: they never replace lastSeenWorkload, never enter spec.workloads, and
+// are evicted first at the owners cap, so a debug pod cannot displace the
+// Deployment or StatefulSet that runs the image.
+func isBarePod(w heimdallv1alpha1.WorkloadRef) bool { return w.Kind == podKind }
+
 func controllerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
 	for i := range refs {
 		if refs[i].Controller != nil && *refs[i].Controller {
@@ -615,7 +633,11 @@ func controllerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
 
 // topOwner returns the top-level workload that owns the pod (a CronJob rather
 // than its Job, a Deployment rather than its ReplicaSet). When a parent cannot
-// be read it returns the deepest owner found, and nil for an unowned pod.
+// be read it returns the deepest owner found. A pod with no controller (a
+// bare pod from kubectl run, a debug or test pod) is attributed to itself
+// (Kind Pod), so a short-lived pod still leaves a record of where its image
+// ran. That is a last resort: see isBarePod for how it is kept out of the way
+// of real owners.
 //
 // resolved is false when following a parent failed (for example the Job was
 // already garbage collected), so the result may be less specific than a
@@ -623,7 +645,7 @@ func controllerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
 func (r *PodReconciler) topOwner(ctx context.Context, pod *corev1.Pod) (owner *heimdallv1alpha1.WorkloadRef, resolved bool) {
 	ref := controllerRef(pod.OwnerReferences)
 	if ref == nil {
-		return nil, true
+		return &heimdallv1alpha1.WorkloadRef{Kind: podKind, Name: pod.Name, Namespace: pod.Namespace, UID: string(pod.UID)}, true
 	}
 	cur := heimdallv1alpha1.WorkloadRef{Kind: ref.Kind, Name: ref.Name, Namespace: pod.Namespace, UID: string(ref.UID)}
 	for depth := 0; depth < 3; depth++ {
