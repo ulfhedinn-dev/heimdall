@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,13 +32,29 @@ const (
 //   - Stale or Historical, unless IncludeIdle is set (then Idle images still
 //     inside the grace window qualify too, which removes their findings from
 //     the exposure totals);
-//   - not the subject of any VerdictOverride.
+//   - not the subject of any VerdictOverride;
+//   - not the image of any live pod (checked against the API server, not the
+//     cache, right before deleting).
+//
+// Delete mode also needs MaxDelete: if there are more candidates than that,
+// nothing is deleted. Set it to the dry-run candidate count, so a restart that
+// finds more than was reviewed deletes nothing.
 type LegacyCleanup struct {
 	Client client.Client
+	// Reader reads straight from the API server. Nil means Client.
 	Reader client.Reader
 	Mode   string
 	// IncludeIdle also removes Idle images within the grace window.
 	IncludeIdle bool
+	// MaxDelete is the most inventories one run may delete. Zero deletes none.
+	MaxDelete int
+}
+
+func (c *LegacyCleanup) reader() client.Reader {
+	if c.Reader != nil {
+		return c.Reader
+	}
+	return c.Client
 }
 
 // SetupWithManager registers the cleanup with the manager.
@@ -88,28 +105,36 @@ func Candidates(invs []heimdallv1alpha1.ImageInventory, overridden map[string]bo
 func (c *LegacyCleanup) Start(ctx context.Context) error {
 	log := ctrl.Log.WithName("legacy-cleanup")
 	var invs heimdallv1alpha1.ImageInventoryList
-	if err := c.Client.List(ctx, &invs); err != nil {
+	if err := c.reader().List(ctx, &invs); err != nil {
 		return err
 	}
-	var ovs heimdallv1alpha1.VerdictOverrideList
-	if err := c.Client.List(ctx, &ovs); err != nil {
+	overridden, err := c.overriddenDigests(ctx)
+	if err != nil {
 		return err
-	}
-	overridden := map[string]bool{}
-	for _, o := range ovs.Items {
-		overridden[o.Spec.ImageDigest] = true
 	}
 	cands := Candidates(invs.Items, overridden, c.IncludeIdle)
-	log.Info("scan done", "mode", c.Mode, "inventories", len(invs.Items), "candidates", len(cands), "includeIdle", c.IncludeIdle)
+	log.Info("scan done", "mode", c.Mode, "inventories", len(invs.Items), "candidates", len(cands), "includeIdle", c.IncludeIdle, "maxDelete", c.MaxDelete)
 	for _, cand := range cands {
 		log.Info("candidate", "mode", c.Mode, "name", cand.Name, "image", cand.Image, "digest", cand.Digest, "state", cand.State)
 	}
 	if c.Mode != CleanupDelete {
-		log.Info("dry run: nothing deleted; set the mode to delete to remove the candidates above")
+		log.Info("dry run: nothing deleted; to delete, set the mode to delete and maxDelete to the candidate count above")
 		return nil
+	}
+	if len(cands) > c.MaxDelete {
+		log.Info("refusing to delete: more candidates than maxDelete", "candidates", len(cands), "maxDelete", c.MaxDelete)
+		return nil
+	}
+	live, err := c.liveDigests(ctx)
+	if err != nil {
+		return fmt.Errorf("list pods: %w", err)
 	}
 	deleted := 0
 	for _, cand := range cands {
+		if live[cand.Digest] {
+			log.Info("kept: a live pod runs this image", "name", cand.Name, "image", cand.Image)
+			continue
+		}
 		if err := c.remove(ctx, cand); err != nil {
 			log.Error(err, "remove", "name", cand.Name, "image", cand.Image)
 			continue
@@ -121,18 +146,68 @@ func (c *LegacyCleanup) Start(ctx context.Context) error {
 	return nil
 }
 
-// remove deletes one candidate, re-reading it first so an image that came back
-// since the scan is kept.
+func (c *LegacyCleanup) overriddenDigests(ctx context.Context) (map[string]bool, error) {
+	var ovs heimdallv1alpha1.VerdictOverrideList
+	if err := c.reader().List(ctx, &ovs); err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, o := range ovs.Items {
+		out[o.Spec.ImageDigest] = true
+	}
+	return out, nil
+}
+
+// liveDigests are the image digests of every pod that exists right now.
+func (c *LegacyCleanup) liveDigests(ctx context.Context) (map[string]bool, error) {
+	var pods corev1.PodList
+	if err := c.reader().List(ctx, &pods); err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for i := range pods.Items {
+		for _, ct := range ExtractContainers(&pods.Items[i]) {
+			if ct.Digest != "" {
+				out[ct.Digest] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+// remove deletes one candidate. It re-reads the inventory and the overrides
+// from the API server first, so an image that came back since the scan is
+// kept, and deletes with a resourceVersion precondition. The digest's report is
+// deleted only once no other inventory shares the digest.
 func (c *LegacyCleanup) remove(ctx context.Context, cand Candidate) error {
 	var inv heimdallv1alpha1.ImageInventory
-	if err := c.Client.Get(ctx, client.ObjectKey{Name: cand.Name}, &inv); err != nil {
+	if err := c.reader().Get(ctx, client.ObjectKey{Name: cand.Name}, &inv); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	if !IsLegacyCandidate(&inv, c.IncludeIdle) {
 		return nil
 	}
+	overridden, err := c.overriddenDigests(ctx)
+	if err != nil {
+		return err
+	}
+	if overridden[inv.Spec.ImageDigest] {
+		return nil
+	}
+	if err := c.Client.Delete(ctx, &inv, client.Preconditions{UID: &inv.UID, ResourceVersion: &inv.ResourceVersion}); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	var all heimdallv1alpha1.ImageInventoryList
+	if err := c.reader().List(ctx, &all); err != nil {
+		return fmt.Errorf("list inventories: %w", err)
+	}
+	for i := range all.Items {
+		if all.Items[i].Name != inv.Name && all.Items[i].Spec.ImageDigest == inv.Spec.ImageDigest {
+			return nil // another inventory still uses this digest's report
+		}
+	}
 	var reports heimdallv1alpha1.VulnerabilityReportList
-	if err := c.Client.List(ctx, &reports); err != nil {
+	if err := c.reader().List(ctx, &reports); err != nil {
 		return fmt.Errorf("list reports: %w", err)
 	}
 	for i := range reports.Items {
@@ -143,7 +218,7 @@ func (c *LegacyCleanup) remove(ctx context.Context, cand Candidate) error {
 			}
 		}
 	}
-	return client.IgnoreNotFound(c.Client.Delete(ctx, &inv, client.Preconditions{UID: &inv.UID}))
+	return nil
 }
 
 // ValidCleanupMode reports whether s is a known mode.

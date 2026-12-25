@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
 )
@@ -71,7 +72,7 @@ func TestLegacyCleanupDryRunDeletesNothingAndDeleteHonoursOverrides(t *testing.T
 		t.Fatalf("dry run changed inventories: %d %v", len(list.Items), err)
 	}
 
-	if err := (&LegacyCleanup{Client: c, Mode: CleanupDelete}).Start(ctx); err != nil {
+	if err := (&LegacyCleanup{Client: c, Reader: c, Mode: CleanupDelete, MaxDelete: 5}).Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.List(ctx, &list); err != nil {
@@ -90,5 +91,81 @@ func TestLegacyCleanupDryRunDeletesNothingAndDeleteHonoursOverrides(t *testing.T
 	}
 	if len(reports.Items) != 1 || reports.Items[0].Name != "rep-keep" {
 		t.Errorf("reports = %+v, want only rep-keep", reports.Items)
+	}
+}
+
+func listNames(t *testing.T, c client.Client) map[string]bool {
+	t.Helper()
+	var list heimdallv1alpha1.ImageInventoryList
+	if err := c.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, i := range list.Items {
+		out[i.Name] = true
+	}
+	return out
+}
+
+func reportCount(t *testing.T, c client.Client) int {
+	t.Helper()
+	var reps heimdallv1alpha1.VulnerabilityReportList
+	if err := c.List(context.Background(), &reps); err != nil {
+		t.Fatal(err)
+	}
+	return len(reps.Items)
+}
+
+// A stale inventory sharing a digest with an Active one must not take the
+// shared report with it.
+func TestLegacyCleanupKeepsReportOfSurvivingSibling(t *testing.T) {
+	stale := legacyInv("stale", digestA, heimdallv1alpha1.StateStale)
+	sibling := legacyInv("sibling", digestA, heimdallv1alpha1.StateActive)
+	sibling.Status.Active = true
+	rep := &heimdallv1alpha1.VulnerabilityReport{ObjectMeta: metav1.ObjectMeta{Name: "rep"}, Spec: heimdallv1alpha1.VulnerabilityReportSpec{ImageDigest: digestA}}
+	c := newClient(t, stale, sibling, rep)
+	if err := (&LegacyCleanup{Client: c, Reader: c, Mode: CleanupDelete, MaxDelete: 5}).Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := listNames(t, c); n["stale"] || !n["sibling"] {
+		t.Errorf("inventories = %v", n)
+	}
+	if reportCount(t, c) != 1 {
+		t.Error("the report of a digest that is still in use was deleted")
+	}
+}
+
+// Delete refuses when there are more candidates than reviewed.
+func TestLegacyCleanupRefusesOverMaxDelete(t *testing.T) {
+	a := legacyInv("a", digestA, heimdallv1alpha1.StateStale)
+	b := legacyInv("b", digestB, heimdallv1alpha1.StateStale)
+	for _, max := range []int{0, 1} {
+		c := newClient(t, a.DeepCopy(), b.DeepCopy())
+		if err := (&LegacyCleanup{Client: c, Reader: c, Mode: CleanupDelete, MaxDelete: max}).Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if n := listNames(t, c); !n["a"] || !n["b"] {
+			t.Errorf("maxDelete=%d with 2 candidates deleted something: %v", max, n)
+		}
+	}
+	c := newClient(t, a.DeepCopy(), b.DeepCopy())
+	if err := (&LegacyCleanup{Client: c, Reader: c, Mode: CleanupDelete, MaxDelete: 2}).Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := listNames(t, c); len(n) != 0 {
+		t.Errorf("maxDelete=2 should delete both: %v", n)
+	}
+}
+
+// An image a live pod runs is kept even if its inventory looks unattributed.
+func TestLegacyCleanupKeepsImageOfLivePod(t *testing.T) {
+	stale := legacyInv("stale", digestA, heimdallv1alpha1.StateStale)
+	pod := testPod("ns", "p", "uid", map[string]string{"main": digestA})
+	c := newClient(t, stale, pod)
+	if err := (&LegacyCleanup{Client: c, Reader: c, Mode: CleanupDelete, MaxDelete: 5}).Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := listNames(t, c); !n["stale"] {
+		t.Error("deleted the inventory of an image a live pod runs")
 	}
 }

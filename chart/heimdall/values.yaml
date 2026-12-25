@@ -148,9 +148,13 @@ staleness:
 # One-time startup cleanup of inventories from before owners were recorded:
 # not running, no recorded owner, stale or historical, no verdict override.
 # off | dry-run (logs candidates only) | delete. Leave on dry-run, read the
-# "legacy-cleanup" log lines, then switch to delete for one rollout and back to off.
+# "legacy-cleanup" log lines, then switch to delete with maxDelete set to the
+# candidate count they reported, and back to off after one rollout. Delete
+# refuses to run when there are more candidates than maxDelete, so a restart
+# that finds more than was reviewed deletes nothing.
 legacyCleanup:
   mode: "off"
+  maxDelete: 0
   # Also remove Idle images still inside their grace window. Drops their
   # findings from the exposure totals.
   includeIdle: false

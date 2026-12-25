@@ -87,6 +87,7 @@ type config struct {
 	historicalAfter   time.Duration
 	legacyCleanup     string
 	legacyIncludeIdle bool
+	legacyMaxDelete   int
 	slaCritical       time.Duration
 	slaHigh           time.Duration
 }
@@ -109,6 +110,7 @@ func parseFlags() config {
 	flag.DurationVar(&cfg.historicalAfter, "historical-after", 90*24*time.Hour, "How long an image stays stale before it is marked historical and leaves the vulnerability metrics. Seeing the image again restarts this timer.")
 	flag.StringVar(&cfg.legacyCleanup, "legacy-cleanup", envOrDefault("HEIMDALL_LEGACY_CLEANUP", "off"), "One-time startup cleanup of inventories from before owners were recorded (not running, no recorded owner, stale or historical, no verdict override): off, dry-run (log candidates only) or delete.")
 	flag.BoolVar(&cfg.legacyIncludeIdle, "legacy-cleanup-include-idle", false, "Also let the legacy cleanup remove Idle images still inside their grace window. That drops their findings from the exposure totals.")
+	flag.IntVar(&cfg.legacyMaxDelete, "legacy-cleanup-max-delete", 0, "Most inventories one legacy cleanup run may delete; with more candidates it deletes none. Set it to the candidate count a dry run reported.")
 	flag.DurationVar(&cfg.slaCritical, "sla-critical", 7*24*time.Hour, "CVE-resolution SLA for CRITICAL findings that have a fix.")
 	flag.DurationVar(&cfg.slaHigh, "sla-high", 30*24*time.Hour, "CVE-resolution SLA for HIGH findings that have a fix.")
 
@@ -270,7 +272,7 @@ func main() {
 		setupLog.Error(nil, "invalid --legacy-cleanup (want off, dry-run or delete)", "value", cfg.legacyCleanup)
 		os.Exit(1)
 	}
-	if err := (&controller.LegacyCleanup{Client: mgr.GetClient(), Mode: strings.ToLower(cfg.legacyCleanup), IncludeIdle: cfg.legacyIncludeIdle}).SetupWithManager(mgr); err != nil {
+	if err := (&controller.LegacyCleanup{Client: mgr.GetClient(), Mode: strings.ToLower(cfg.legacyCleanup), IncludeIdle: cfg.legacyIncludeIdle, MaxDelete: cfg.legacyMaxDelete, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up LegacyCleanup")
 		os.Exit(1)
 	}
