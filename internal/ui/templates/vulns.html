@@ -6,5 +6,5 @@
 <label>State <select name="state">{{range .Opt.State}}<option value="{{.}}"{{if eq . $.F.State}} selected{{end}}>{{or . "any"}}</option>{{end}}</select></label>
 <label>Group by <select name="group">{{range .Opt.Group}}<option value="{{.}}"{{if eq . $.Group}} selected{{end}}>{{or . "none"}}</option>{{end}}</select></label>
 <button type="submit">Apply</button></form>
-<p class="note">{{.Total}} open findings{{if .Truncated}} (showing the first {{.Limit}}){{end}}. Open means not retired; suggested and unknown verdicts stay open. SLA is per image: the image has a fixable CRITICAL/HIGH finding past its SLA.</p>
+<p class="note">{{.Total}} open findings across {{.Workloads}} workloads (top-level owners){{if .Truncated}} (showing the first {{.Limit}}){{end}}. Open means not retired; suggested and unknown verdicts stay open. SLA is per image: the image has a fixable CRITICAL/HIGH finding past its SLA.</p>
 {{range .Groups}}{{if .Key}}<h2>{{.Key}} ({{len .Rows}})</h2>{{end}}{{template "rows" .Rows}}{{end}}{{end}}

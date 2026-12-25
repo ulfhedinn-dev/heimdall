@@ -7,7 +7,7 @@
 {{range .}}<tr><td class="sev-{{.Severity}}">{{.Severity}}</td>
 <td>{{if .URL}}<a href="{{.URL}}" rel="noopener noreferrer">{{.VulnID}}</a>{{else}}{{.VulnID}}{{end}}{{with .Title}}<div class="note">{{.}}</div>{{end}}</td>
 <td>{{.Package}}</td><td>{{.Version}}</td><td>{{or .FixedIn "-"}}</td><td>{{ts .FirstSeen}}</td>
-<td><a href="/images/{{.Digest}}">{{.ImageRef}}</a><div class="note">{{.State}}{{if .SLABreached}}, SLA breached{{end}}</div></td>
+<td><a href="/images/{{.Digest}}">{{.ImageRef}}</a><div class="note">{{.State}}{{with .SupersededBy}}, superseded by {{.}}{{end}}{{if .SLABreached}}, SLA breached{{end}}</div>{{range .Workloads}}<div class="note">{{.}}</div>{{end}}</td>
 <td><span class="v-{{.Verdict}}">{{.Verdict}}</span>{{with .Rule}}<div class="note">{{.}}</div>{{end}}
 {{if .Justif}}<div class="note">{{.Justif}}</div>{{end}}
 {{if .Evidence}}<ul class="ev">{{range .Evidence}}<li>{{.}}</li>{{end}}</ul>{{end}}

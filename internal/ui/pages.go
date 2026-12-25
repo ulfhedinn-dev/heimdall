@@ -109,11 +109,17 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Idle and Stale images stay out of the list unless asked for: they are
+	// counted in the summary, but are not what runs now.
+	includeIdle := r.URL.Query().Get("idle") == "1"
 	type img struct {
 		Digest, Ref, State, Scan                 string
 		Crit, High, Med, Low, Retired, Suggested int
 		SLA                                      bool
+		Owners                                   []string
+		SupersededBy                             string
 	}
+	hidden := 0
 	var imgs []img
 	var invs []heimdallv1alpha1.ImageInventory
 	var reps []heimdallv1alpha1.VulnerabilityReport
@@ -126,11 +132,16 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		st := v.Inv.Status
+		if st.State != heimdallv1alpha1.StateActive && !includeIdle {
+			hidden++
+			continue
+		}
 		imgs = append(imgs, img{v.Inv.Spec.ImageDigest, v.Inv.Spec.ImageRef, string(st.State), string(st.ScanResult),
 			st.CriticalCount, st.HighCount, st.MediumCount, st.LowCount, st.NotAffectedCount, st.SuggestedNotAffectedCount,
-			st.Exposure != nil && st.Exposure.SLABreached})
+			st.Exposure != nil && st.Exposure.SLABreached, v.Workloads, v.SupersededBy})
 	}
-	render(w, "overview", map[string]any{"Title": "Overview", "Sum": Summarize(now, invs, reps), "Images": imgs})
+	render(w, "overview", map[string]any{"Title": "Overview", "Sum": Summarize(now, invs, reps), "Images": imgs,
+		"IncludeIdle": includeIdle, "Hidden": hidden})
 }
 
 func (s *Server) vulns(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +162,7 @@ func (s *Server) vulns(w http.ResponseWriter, r *http.Request) {
 	}
 	render(w, "vulns", map[string]any{
 		"Title": "Open vulnerabilities", "F": f, "Group": group, "Groups": GroupRows(rows, group),
-		"Total": total, "Truncated": total > rowLimit, "Limit": rowLimit,
+		"Total": total, "Workloads": WorkloadCount(rows), "Truncated": total > rowLimit, "Limit": rowLimit,
 		"Opt": map[string][]string{
 			"Severity": {"", "CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}, "Fixable": {"", "yes", "no"},
 			"SLA": {"", "breached"}, "State": {"", "Active", "Idle", "Stale"}, "Group": {"", "image", "workload", "namespace"},
@@ -215,7 +226,7 @@ func (s *Server) image(w http.ResponseWriter, r *http.Request) {
 		if v.Inv.Spec.ImageDigest == d {
 			render(w, "image", map[string]any{
 				"Title": v.Inv.Spec.ImageRef, "Inv": v.Inv, "Report": v.Report, "Rows": v.Rows(),
-				"Namespaces": v.Namespaces, "Workloads": v.Workloads,
+				"Namespaces": v.Namespaces, "Workloads": v.Workloads, "Owners": v.Owners, "SupersededBy": v.SupersededBy,
 				"SLABreached": v.Inv.Status.Exposure != nil && v.Inv.Status.Exposure.SLABreached,
 			})
 			return

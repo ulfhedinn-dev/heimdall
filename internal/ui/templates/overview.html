@@ -8,6 +8,7 @@
 <div class="card"><b>{{.Sum.LeftToAct.Suggested}}</b>suggested not-affected (still open)</div></div>
 <p class="note">{{.Sum.Images.Counted}} images counted ({{.Sum.Images.Active}} active, {{.Sum.Images.Idle}} idle, {{.Sum.Images.Stale}} stale); {{.Sum.Images.Excluded}} excluded (historical or not yet scanned).</p>
 <h2>Images</h2>
-<table><thead><tr><th>Image</th><th>State</th><th>Scan</th><th>Crit</th><th>High</th><th>Med</th><th>Low</th><th>Retired</th><th>Suggested</th><th>SLA</th></tr></thead><tbody>
-{{range .Images}}<tr><td><a href="/images/{{.Digest}}">{{.Ref}}</a></td><td>{{.State}}</td><td>{{.Scan}}</td><td>{{.Crit}}</td><td>{{.High}}</td><td>{{.Med}}</td><td>{{.Low}}</td><td>{{.Retired}}</td><td>{{.Suggested}}</td><td>{{if .SLA}}breached{{end}}</td></tr>
-{{else}}<tr><td colspan="10">No images.</td></tr>{{end}}</tbody></table>{{end}}
+<p class="note">{{if .IncludeIdle}}Showing all counted images, including idle ones within the grace window. <a href="/">Show active only</a>{{else}}Showing active images only{{if .Hidden}} ({{.Hidden}} idle or stale hidden){{end}}. <a href="/?idle=1">Include idle / within grace window</a>{{end}}</p>
+<table><thead><tr><th>Image</th><th>Owner</th><th>State</th><th>Scan</th><th>Crit</th><th>High</th><th>Med</th><th>Low</th><th>Retired</th><th>Suggested</th><th>SLA</th></tr></thead><tbody>
+{{range .Images}}<tr><td><a href="/images/{{.Digest}}">{{.Ref}}</a></td><td>{{range .Owners}}{{.}}<br>{{else}}<span class="note">unattributed</span>{{end}}</td><td>{{.State}}{{with .SupersededBy}}<div class="note">superseded by {{.}}</div>{{end}}</td><td>{{.Scan}}</td><td>{{.Crit}}</td><td>{{.High}}</td><td>{{.Med}}</td><td>{{.Low}}</td><td>{{.Retired}}</td><td>{{.Suggested}}</td><td>{{if .SLA}}breached{{end}}</td></tr>
+{{else}}<tr><td colspan="11">No images.</td></tr>{{end}}</tbody></table>{{end}}
