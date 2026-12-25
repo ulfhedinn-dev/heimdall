@@ -58,6 +58,11 @@ spec:
             - --grace-multiplier={{ .Values.staleness.graceMultiplier }}
             - --stale-scan-interval={{ .Values.staleness.staleScanIntervalHours }}h
             - --historical-after={{ .Values.staleness.historicalAfterHours }}h
+            {{- if ne .Values.legacyCleanup.mode "off" }}
+            - --legacy-cleanup={{ .Values.legacyCleanup.mode }}
+            - --legacy-cleanup-include-idle={{ .Values.legacyCleanup.includeIdle }}
+            - --legacy-cleanup-max-delete={{ .Values.legacyCleanup.maxDelete }}
+            {{- end }}
             - --sla-critical={{ .Values.staleness.slaCriticalHours }}h
             - --sla-high={{ .Values.staleness.slaHighHours }}h
             - --gcr-enabled={{ .Values.gcr.enabled }}
