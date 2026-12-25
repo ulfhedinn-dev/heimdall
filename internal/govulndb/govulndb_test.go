@@ -40,3 +40,32 @@ func TestParseRejectsGarbage(t *testing.T) {
 		t.Error("expected error")
 	}
 }
+
+func TestMergedImportsAndMissingSymbols(t *testing.T) {
+	s, err := Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// GO-2023-2185 lists stdlib in two blocks with different import sets.
+	var e *Entry
+	for i := range s.Entries {
+		if s.Entries[i].ID == "GO-2023-2185" {
+			e = &s.Entries[i]
+		}
+	}
+	if e == nil {
+		t.Fatal("GO-2023-2185 missing")
+	}
+	blocks := 0
+	for _, m := range e.Modules {
+		if m.Name == "stdlib" {
+			blocks++
+		}
+	}
+	if blocks < 2 || len(e.Imports("stdlib")) < 2 || !e.HasSymbols("stdlib") {
+		t.Errorf("expected merged imports from %d stdlib blocks, got %+v", blocks, e.Imports("stdlib"))
+	}
+	if (Entry{Modules: []Module{{Name: "m"}}}).HasSymbols("m") {
+		t.Error("an advisory without imports has no symbol data")
+	}
+}

@@ -16,6 +16,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -38,10 +40,19 @@ type osv struct {
 	} `json:"affected"`
 }
 
+// minEntries is the fewest advisories a sane download has.
+const minEntries = 4000
+
+var idRE = regexp.MustCompile(`^GO-\d{4}-\d+$`)
+
 func main() {
 	base := flag.String("url", "https://vuln.go.dev", "database base URL")
 	out := flag.String("out", "internal/govulndb/snapshot.json.gz", "output file")
 	flag.Parse()
+	if !strings.HasPrefix(*base, "https://") {
+		fmt.Fprintln(os.Stderr, "govulndb: -url must be https")
+		os.Exit(1)
+	}
 	if err := run(context.Background(), *base, *out); err != nil {
 		fmt.Fprintln(os.Stderr, "govulndb:", err)
 		os.Exit(1)
@@ -82,6 +93,9 @@ func run(ctx context.Context, base, out string) error {
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	for _, ix := range index {
+		if !idRE.MatchString(ix.ID) {
+			return fmt.Errorf("unexpected advisory ID %q in the index", ix.ID)
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(id string) {
@@ -120,16 +134,51 @@ func run(ctx context.Context, base, out string) error {
 		return firstErr
 	}
 	sort.Slice(snap.Entries, func(i, j int) bool { return snap.Entries[i].ID < snap.Entries[j].ID })
-	f, err := os.Create(out)
+	if err := sanity(&snap, out); err != nil {
+		return fmt.Errorf("refusing to write %s: %w", out, err)
+	}
+	// Write next to the target and rename, so a failure never leaves a
+	// truncated snapshot in place of a good one.
+	f, err := os.CreateTemp(filepath.Dir(out), ".snapshot-*")
 	if err != nil {
 		return err
 	}
+	defer func() { _ = os.Remove(f.Name()) }()
 	zw, _ := gzip.NewWriterLevel(f, gzip.BestCompression)
 	if err := json.NewEncoder(zw).Encode(&snap); err != nil {
+		_ = f.Close()
 		return err
 	}
 	if err := zw.Close(); err != nil {
+		_ = f.Close()
 		return err
 	}
-	return f.Close()
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), out)
+}
+
+// sanity rejects a download that is implausibly small, or more than 10%
+// smaller than the snapshot it would replace.
+func sanity(snap *govulndb.Snapshot, out string) error {
+	if snap.Modified == "" {
+		return fmt.Errorf("database modified time is empty")
+	}
+	if len(snap.Entries) < minEntries {
+		return fmt.Errorf("only %d advisories (want at least %d)", len(snap.Entries), minEntries)
+	}
+	if b, err := os.ReadFile(out); err == nil {
+		if old, err := govulndb.Parse(b); err == nil && len(snap.Entries)*10 < len(old.Entries)*9 {
+			return fmt.Errorf("%d advisories, down from %d", len(snap.Entries), len(old.Entries))
+		}
+	}
+	if len(snap.Lookup("CVE-2023-45288", "stdlib")) == 0 {
+		return fmt.Errorf("spot-check CVE-2023-45288 missing")
+	}
+	return nil
 }
