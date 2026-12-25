@@ -129,10 +129,10 @@ const (
 func combine(cs ...verdict) verdict {
 	out := vAffected
 	for _, c := range cs {
-		switch {
-		case c == vNotAffected:
+		switch c {
+		case vNotAffected:
 			return vNotAffected
-		case c == vUnknown:
+		case vUnknown:
 			out = vUnknown
 		}
 	}
