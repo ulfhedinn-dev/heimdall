@@ -85,6 +85,8 @@ type config struct {
 	graceMultiplier   float64
 	staleScanInterval time.Duration
 	historicalAfter   time.Duration
+	legacyCleanup     string
+	legacyIncludeIdle bool
 	slaCritical       time.Duration
 	slaHigh           time.Duration
 }
@@ -105,6 +107,8 @@ func parseFlags() config {
 	flag.Float64Var(&cfg.graceMultiplier, "grace-multiplier", 2, "Grace window as a multiple of a CronJob schedule interval or observed run cadence.")
 	flag.DurationVar(&cfg.staleScanInterval, "stale-scan-interval", 7*24*time.Hour, "Rescan cadence for stale images (no pod and past the grace window).")
 	flag.DurationVar(&cfg.historicalAfter, "historical-after", 90*24*time.Hour, "How long an image stays stale before it is marked historical and leaves the vulnerability metrics. Seeing the image again restarts this timer.")
+	flag.StringVar(&cfg.legacyCleanup, "legacy-cleanup", envOrDefault("HEIMDALL_LEGACY_CLEANUP", "off"), "One-time startup cleanup of inventories from before owners were recorded (not running, no recorded owner, stale or historical, no verdict override): off, dry-run (log candidates only) or delete.")
+	flag.BoolVar(&cfg.legacyIncludeIdle, "legacy-cleanup-include-idle", false, "Also let the legacy cleanup remove Idle images still inside their grace window. That drops their findings from the exposure totals.")
 	flag.DurationVar(&cfg.slaCritical, "sla-critical", 7*24*time.Hour, "CVE-resolution SLA for CRITICAL findings that have a fix.")
 	flag.DurationVar(&cfg.slaHigh, "sla-high", 30*24*time.Hour, "CVE-resolution SLA for HIGH findings that have a fix.")
 
@@ -262,6 +266,14 @@ func main() {
 	}
 
 	// Pod controller: builds the inventory.
+	if !controller.ValidCleanupMode(cfg.legacyCleanup) {
+		setupLog.Error(nil, "invalid --legacy-cleanup (want off, dry-run or delete)", "value", cfg.legacyCleanup)
+		os.Exit(1)
+	}
+	if err := (&controller.LegacyCleanup{Client: mgr.GetClient(), Mode: strings.ToLower(cfg.legacyCleanup), IncludeIdle: cfg.legacyIncludeIdle}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to set up LegacyCleanup")
+		os.Exit(1)
+	}
 	if err := (&controller.OwnerBackfill{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up OwnerBackfill")
 		os.Exit(1)

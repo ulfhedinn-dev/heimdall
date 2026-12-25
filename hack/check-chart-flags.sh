@@ -10,7 +10,7 @@ defined=$(grep -oE 'flag\.[A-Za-z0-9]+Var\(&cfg\.[A-Za-z0-9]+, "[a-z0-9-]+"' cmd
 
 rendered=$(helm template heimdall chart/heimdall \
   --set trivy.offline=true --set ecr.enabled=true --set leaderElection.enabled=true \
-  --set falsePositives.inspectSecrets=true --set slack.uiBaseUrl=https://ui.example \
+  --set falsePositives.inspectSecrets=true --set legacyCleanup.mode=dry-run --set slack.uiBaseUrl=https://ui.example \
   --set 'fallbackPullSecrets={a/b}' --set 'falsePositives.autoRules={r}' --set 'falsePositives.autoNamespaces={n}' \
   | grep -oE '^ +- "?--[a-z0-9-]+' | sed -E 's/^ +- "?--//' | sort -u)
 [ -n "$rendered" ] || { echo "chart rendered no flags" >&2; exit 1; }

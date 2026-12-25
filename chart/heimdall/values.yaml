@@ -145,6 +145,16 @@ staleness:
   slaCriticalHours: 168
   slaHighHours: 720
 
+# One-time startup cleanup of inventories from before owners were recorded:
+# not running, no recorded owner, stale or historical, no verdict override.
+# off | dry-run (logs candidates only) | delete. Leave on dry-run, read the
+# "legacy-cleanup" log lines, then switch to delete for one rollout and back to off.
+legacyCleanup:
+  mode: "off"
+  # Also remove Idle images still inside their grace window. Drops their
+  # findings from the exposure totals.
+  includeIdle: false
+
 trivy:
   cacheDir: /var/cache/heimdall/trivy
   offline: false       # skip DB updates (needs a pre-populated cache)
