@@ -23,6 +23,10 @@ import (
 // maxNameTab bounds the name table that is read into memory.
 const maxNameTab = 64 << 20
 
+// maxNames bounds the number of names indexed, so a hostile table of many
+// tiny names cannot exhaust memory.
+const maxNames = 1 << 20
+
 // Info is what one Go executable contains.
 type Info struct {
 	GoVersion string
@@ -73,7 +77,11 @@ func Read(ra io.ReaderAt) (*Info, error) {
 	if err != nil {
 		return nil, err
 	}
-	info.pkgs = indexNames(names)
+	pkgs, err := indexNames(names)
+	if err != nil {
+		return nil, err
+	}
+	info.pkgs = pkgs
 	return info, nil
 }
 
@@ -113,8 +121,9 @@ func nameTab(r *io.SectionReader, bo binary.ByteOrder) ([]byte, error) {
 	return buf, nil
 }
 
-func indexNames(tab []byte) map[string]map[string]struct{} {
+func indexNames(tab []byte) (map[string]map[string]struct{}, error) {
 	pkgs := map[string]map[string]struct{}{}
+	count := 0
 	for len(tab) > 0 {
 		var n []byte
 		if i := indexNUL(tab); i >= 0 {
@@ -126,6 +135,9 @@ func indexNames(tab []byte) map[string]map[string]struct{} {
 		if !ok {
 			continue
 		}
+		if count++; count > maxNames {
+			return nil, fmt.Errorf("%w: more than %d function names", ErrNotGo, maxNames)
+		}
 		set := pkgs[pkg]
 		if set == nil {
 			set = map[string]struct{}{}
@@ -133,7 +145,7 @@ func indexNames(tab []byte) map[string]map[string]struct{} {
 		}
 		set[sym] = struct{}{}
 	}
-	return pkgs
+	return pkgs, nil
 }
 
 func indexNUL(b []byte) int {
@@ -147,26 +159,48 @@ func indexNUL(b []byte) int {
 
 // splitName splits a linker symbol name into the package path and a
 // normalised symbol: "(*T).M" and "(T).M" become "T.M", and generic
-// instantiation brackets are dropped. The package path ends at the first dot
-// after the last slash (the linker escapes dots in the last element).
+// instantiation brackets are dropped. Type arguments can contain slashes,
+// dots, parentheses and spaces ("List[go.shape.struct { X a/b.T }]"), so the
+// package path is looked for only before the first '[' or '('. It ends at
+// the first dot after the last slash of that head (the linker escapes dots
+// in the last element).
 func splitName(n string) (pkg, sym string, ok bool) {
-	slash := strings.LastIndexByte(n, '/')
-	dot := strings.IndexByte(n[slash+1:], '.')
+	head := n
+	if i := strings.IndexAny(n, "[("); i >= 0 {
+		head = n[:i]
+	}
+	slash := strings.LastIndexByte(head, '/')
+	dot := strings.IndexByte(head[slash+1:], '.')
 	if dot < 0 {
 		return "", "", false
 	}
-	pkg = unescape(n[:slash+1+dot])
-	sym = n[slash+1+dot+1:]
-	if sym == "" {
+	end := slash + 1 + dot
+	pkg = unescape(n[:end])
+	rest := n[end+1:]
+	if rest == "" {
 		return "", "", false
 	}
-	if strings.HasPrefix(sym, "(") {
-		if end := strings.IndexByte(sym, ')'); end > 0 {
-			recv := strings.TrimPrefix(sym[1:end], "*")
-			sym = recv + sym[end+1:]
+	if strings.HasPrefix(rest, "(") {
+		depth, closeAt := 0, -1
+	scan:
+		for i, c := range rest {
+			switch c {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					closeAt = i
+					break scan
+				}
+			}
 		}
+		if closeAt < 0 {
+			return "", "", false
+		}
+		rest = strings.TrimPrefix(stripGenerics(rest[1:closeAt]), "*") + rest[closeAt+1:]
 	}
-	return pkg, stripGenerics(sym), true
+	return pkg, stripGenerics(rest), true
 }
 
 func unescape(p string) string { return strings.ReplaceAll(p, "%2e", ".") }
@@ -225,4 +259,12 @@ func (i *Info) SymbolCount() int {
 		n += len(s)
 	}
 	return n
+}
+
+// Plausible reports whether the name table looks like an unobfuscated Go
+// program: runtime.main and main.main are linked in. Tools that rename
+// symbols fail this, and then a missing name proves nothing. Callers treat
+// absence as evidence only when Plausible is true.
+func (i *Info) Plausible() bool {
+	return i.Has("runtime", "main") && i.Has("main", "main")
 }

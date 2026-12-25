@@ -59,6 +59,13 @@ func TestReadSymbols(t *testing.T) {
 					t.Errorf("Has(%s) = %v, want %v (%s)", c.sym, got, c.want, c.why)
 				}
 			}
+			// Generic instantiations whose type arguments mention other packages.
+			if !info.Has("example.com/fixture/gen", "List.Push") || !info.Has("example.com/fixture/gen", "Map") {
+				t.Error("generic instantiation with a cross-package type argument not found")
+			}
+			if !info.Plausible() {
+				t.Error("Plausible() false for a normal build")
+			}
 			if !info.Has("main", "main") || !info.Has("runtime", "main") {
 				t.Error("main.main / runtime.main missing")
 			}
