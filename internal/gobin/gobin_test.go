@@ -1,0 +1,101 @@
+package gobin
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+// build compiles testdata/fixture with the given extra go build flags for
+// linux/arm64 and returns the opened binary.
+func build(t *testing.T, flags ...string) *os.File {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+	out := filepath.Join(t.TempDir(), "fx")
+	args := append([]string{"build"}, flags...)
+	args = append(args, "-o", out, ".")
+	cmd := exec.Command("go", args...)
+	cmd.Dir = "testdata/fixture"
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, b)
+	}
+	f, err := os.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+func TestReadSymbols(t *testing.T) {
+	for name, flags := range map[string][]string{
+		"default":  nil,
+		"trimpath": {"-trimpath"},
+		"stripped": {"-ldflags=-s -w"},
+		"noinline": {"-gcflags=-l"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			info, err := Read(build(t, flags...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			const p = "example.com/fixture/inl"
+			for _, c := range []struct {
+				sym  string
+				want bool
+				why  string
+			}{
+				{"Tiny", true, "inlined function with logic"},
+				{"Server.Next", true, "method used as a method value"},
+				{"Server.ViaIface", true, "inlined after devirtualisation"},
+				{"Never", false, "unreferenced function is dead-code eliminated"},
+				{"Server.Nex", false, "prefix of a name is not the name"},
+			} {
+				if got := info.Has(p, c.sym); got != c.want {
+					t.Errorf("Has(%s) = %v, want %v (%s)", c.sym, got, c.want, c.why)
+				}
+			}
+			if !info.Has("main", "main") || !info.Has("runtime", "main") {
+				t.Error("main.main / runtime.main missing")
+			}
+			if !info.HasPackage(p) || info.HasPackage("example.com/nothing") {
+				t.Error("HasPackage wrong")
+			}
+			if info.GoVersion == "" || info.SymbolCount() == 0 {
+				t.Errorf("empty info: %+v", info)
+			}
+		})
+	}
+}
+
+func TestReadRejectsNonGo(t *testing.T) {
+	f, err := os.Open("/bin/ls")
+	if err != nil {
+		t.Skip("no /bin/ls")
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := Read(f); err == nil {
+		t.Error("expected an error for a non-Go file")
+	}
+}
+
+func TestSplitName(t *testing.T) {
+	for in, want := range map[string][3]string{
+		"net/http.(*Server).Serve":                        {"net/http", "Server.Serve", "ok"},
+		"golang.org/x/net/idna.ToASCII":                   {"golang.org/x/net/idna", "ToASCII", "ok"},
+		"gopkg.in/yaml%2ev3.Unmarshal":                    {"gopkg.in/yaml.v3", "Unmarshal", "ok"},
+		"example.com/p.Map[go.shape.int]":                 {"example.com/p", "Map", "ok"},
+		"example.com/p.(*List[go.shape.int]).Push":        {"example.com/p", "List.Push", "ok"},
+		"vendor/golang.org/x/net/idna.(*Profile).process": {"vendor/golang.org/x/net/idna", "Profile.process", "ok"},
+		"runtime": {"", "", ""},
+	} {
+		pkg, sym, ok := splitName(in)
+		if (want[2] == "ok") != ok || pkg != want[0] || sym != want[1] {
+			t.Errorf("splitName(%q) = %q, %q, %v; want %v", in, pkg, sym, ok, want)
+		}
+	}
+}
