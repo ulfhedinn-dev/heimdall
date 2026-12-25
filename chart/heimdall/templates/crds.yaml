@@ -313,6 +313,57 @@ spec:
                   NotAffectedCount is the number of findings retired as not affected in
                   the most recent scan. They are not included in the severity counts.
                 type: integer
+              owners:
+                description: |-
+                  Owners are the top-level workloads that have run this image, newest
+                  first. They are deduplicated by namespace, kind and name, kept while the
+                  image is Idle or Stale, and capped to the most recently seen.
+                items:
+                  description: |-
+                    OwnerRecord is a top-level workload (Deployment, StatefulSet, DaemonSet,
+                    CronJob, ...) that has run an image, with when it was first and last seen
+                    doing so. Unlike spec.workloads it survives the image going Idle.
+                  properties:
+                    firstSeen:
+                      description: FirstSeen is when this owner was first observed
+                        running the image.
+                      format: date-time
+                      type: string
+                    inferred:
+                      description: |-
+                        Inferred is true when the owner was derived from a name (a legacy Job
+                        or ReplicaSet entry collapsed to its CronJob or Deployment) rather than
+                        read from ownerReferences.
+                      type: boolean
+                    kind:
+                      description: Kind is the owner resource kind (e.g. ReplicaSet,
+                        StatefulSet, DaemonSet, Job).
+                      type: string
+                    lastSeen:
+                      description: LastSeen is the last time this owner was observed
+                        running the image.
+                      format: date-time
+                      type: string
+                    name:
+                      description: Name is the name of the owner.
+                      type: string
+                    namespace:
+                      description: Namespace of the owning workload.
+                      type: string
+                    uid:
+                      description: UID of the owning workload.
+                      type: string
+                  required:
+                  - firstSeen
+                  - kind
+                  - lastSeen
+                  - name
+                  - namespace
+                  - uid
+                  type: object
+                maxItems: 20
+                type: array
+                x-kubernetes-list-type: atomic
               scanResult:
                 description: ScanResult is the summary of the most recent scan.
                 enum:

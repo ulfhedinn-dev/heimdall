@@ -16,6 +16,22 @@ type WorkloadRef struct {
 	UID string `json:"uid"`
 }
 
+// OwnerRecord is a top-level workload (Deployment, StatefulSet, DaemonSet,
+// CronJob, ...) that has run an image, with when it was first and last seen
+// doing so. Unlike spec.workloads it survives the image going Idle.
+type OwnerRecord struct {
+	WorkloadRef `json:",inline"`
+	// FirstSeen is when this owner was first observed running the image.
+	FirstSeen metav1.Time `json:"firstSeen"`
+	// LastSeen is the last time this owner was observed running the image.
+	LastSeen metav1.Time `json:"lastSeen"`
+	// Inferred is true when the owner was derived from a name (a legacy Job
+	// or ReplicaSet entry collapsed to its CronJob or Deployment) rather than
+	// read from ownerReferences.
+	// +optional
+	Inferred bool `json:"inferred,omitempty"`
+}
+
 // PodRef identifies a Pod that is running a particular image.
 type PodRef struct {
 	// Namespace of the pod.
@@ -147,6 +163,14 @@ type ImageInventoryStatus struct {
 	// Deployment) of the pod where the image was last seen.
 	// +optional
 	LastSeenWorkload *WorkloadRef `json:"lastSeenWorkload,omitempty"`
+
+	// Owners are the top-level workloads that have run this image, newest
+	// first. They are deduplicated by namespace, kind and name, kept while the
+	// image is Idle or Stale, and capped to the most recently seen.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=20
+	Owners []OwnerRecord `json:"owners,omitempty"`
 
 	// Sightings holds the start times of the most recent runs (transitions from
 	// no pods to at least one pod), oldest first. The observed cadence of
