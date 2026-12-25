@@ -41,6 +41,9 @@ type PlatformRule struct {
 	// Libraries are file name prefixes (e.g. "libcrypto.so") of the affected
 	// code, whose ELF class is checked when AffectedWordBits is set.
 	Libraries []string
+	// NotCovered lists what the evidence cannot see, shown with a NotAffected
+	// verdict.
+	NotCovered []string
 	// Source is the advisory the entry was taken from.
 	Source string
 	// Justification is the OpenVEX justification for a NotAffected verdict.
@@ -62,6 +65,7 @@ var OpenSSL32Bit = PlatformRule{
 	Condition:        "32-bit platform",
 	AffectedWordBits: 32,
 	Libraries:        []string{"libcrypto.so", "libssl.so"},
+	NotCovered:       []string{"the library's code linked statically into other binaries", "OpenSSL bundled under another file name (vendored or mangled copies)"},
 	Source:           "https://www.cve.org/CVERecord?id=CVE-2026-31789",
 	Justification:    "vulnerable_code_not_present",
 }
@@ -75,6 +79,7 @@ var GoNetWindows = PlatformRule{
 	Packages:      []string{"stdlib"},
 	Condition:     "Windows",
 	AffectedOS:    []string{"windows"},
+	NotCovered:    []string{"Go binaries built for Windows and shipped as files inside a non-Windows image (the finding does not say which binary it is for)"},
 	Source:        "https://www.cve.org/CVERecord?id=CVE-2026-39836",
 	Justification: "vulnerable_code_not_present",
 }
@@ -203,10 +208,10 @@ func (r *PlatformRule) judge(in instance, scanned v1.Platform) (verdict, string)
 		cs, lines = append(cs, v), append(lines, l)
 	}
 	v := combine(cs...)
-	// The finding comes from the scanner's platform; if the pods run another,
-	// it may not describe what ran. Affected still stands.
-	if v == vNotAffected && scanned.Architecture != "" &&
-		(in.img.Arch != scanned.Architecture || in.img.OS != scanned.OS) {
+	// The finding comes from the scanner's platform; if the pods run another
+	// (or the scanner's platform is not known), it may not describe what ran.
+	// Affected still stands.
+	if v == vNotAffected && (in.img.Arch != scanned.Architecture || in.img.OS != scanned.OS) {
 		return vUnknown, fmt.Sprintf("node %s runs %s/%s but the finding was scanned on %s/%s", in.node.Name, in.img.OS, in.img.Arch, scanned.OS, scanned.Architecture)
 	}
 	return v, strings.Join(lines, "; ")
@@ -242,7 +247,11 @@ func (e *Engine) assessPlatformRule(ctx context.Context, inv *heimdallv1alpha1.I
 				gaps = append(gaps, fmt.Sprintf("image for %s/%s (node %s) not inspected: %v", n.OS, n.Arch, n.Name, err))
 				continue
 			}
-			gaps = append(gaps, img.Gaps...)
+			for _, g := range img.Gaps {
+				if !slices.Contains(gaps, g) {
+					gaps = append(gaps, g)
+				}
+			}
 			v, line := rule.judge(instance{node: n, img: img}, e.ScanPlatform)
 			line += fmt.Sprintf(" (pods %s)", strings.Join(n.Pods, ", "))
 			switch v {
@@ -267,7 +276,10 @@ func (e *Engine) assessPlatformRule(ctx context.Context, inv *heimdallv1alpha1.I
 		a.Status = scanner.AssessmentNotAffected
 		a.Justification = rule.Justification
 		a.Evidence = append([]string{fmt.Sprintf("every running instance is outside the affected platform (%s; source %s)", rule.Condition, rule.Source)}, ok...)
-		a.Evidence = append(a.Evidence, "not covered: the library's code linked statically into other binaries")
+		for _, nc := range rule.NotCovered {
+			a.Evidence = append(a.Evidence, "not covered: "+nc)
+		}
+		a.Evidence = append(a.Evidence, "snapshot: reflects the nodes the pods are on now; a pod rescheduled onto another platform is only re-assessed at the next scan")
 		a.Applied = e.applies(rule.ID, nodes.Namespaces)
 	}
 	sort.Strings(a.Evidence[1:])
