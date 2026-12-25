@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	gover "go/version"
 	"slices"
 	"sort"
 	"strings"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+
+	"golang.org/x/mod/semver"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
 	"github.com/ulfhedinn-dev/heimdall/internal/gobin"
@@ -143,18 +146,46 @@ func EvalBinary(info *gobin.Info, queries []GoQuery) map[string]GoQueryResult {
 	return out
 }
 
-func trimVersion(v string) string {
+// goVersion normalises a Go toolchain version ("go1.25.3", "1.25.3",
+// "go1.20") to the form go/version understands, or "" if it is not valid.
+func goVersion(v string) string {
 	v = strings.TrimSpace(v)
 	if f := strings.Fields(v); len(f) > 0 {
 		v = f[0]
 	}
-	v = strings.TrimPrefix(v, "go")
-	return strings.TrimPrefix(v, "v")
+	v = "go" + strings.TrimPrefix(v, "go")
+	if gover.IsValid(v) && strings.Count(strings.SplitN(gover.Lang(v), "rc", 2)[0], ".") == 1 && v == gover.Lang(v) {
+		v += ".0" // go1.25 is go1.25.0
+	}
+	if !gover.IsValid(v) {
+		return ""
+	}
+	return v
 }
 
+// moduleVersion returns v as a valid semantic version with a "v" prefix, or "".
+func moduleVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	if !semver.IsValid(v) {
+		return ""
+	}
+	return v
+}
+
+// carries decides whether a binary was built with the vulnerable version. It
+// says NotCarried only when both versions are valid and differ; a version
+// that can't be compared (a development toolchain, a form the scanner and
+// the build info render differently) is CarryUnknown, never "safe".
 func carries(info *gobin.Info, module, version string) (CarryState, string) {
 	if module == "stdlib" {
-		if trimVersion(info.GoVersion) == trimVersion(version) {
+		have, want := goVersion(info.GoVersion), goVersion(version)
+		switch {
+		case have == "" || want == "":
+			return CarryUnknown, fmt.Sprintf("Go version %q or %q can't be compared", info.GoVersion, version)
+		case gover.Compare(have, want) == 0:
 			return Carried, ""
 		}
 		return NotCarried, ""
@@ -169,7 +200,11 @@ func carries(info *gobin.Info, module, version string) (CarryState, string) {
 	if d.Replaced {
 		return CarryUnknown, "module is replaced in the build"
 	}
-	if trimVersion(d.Version) == trimVersion(version) {
+	have, want := moduleVersion(d.Version), moduleVersion(version)
+	switch {
+	case have == "" || want == "":
+		return CarryUnknown, fmt.Sprintf("module version %q or %q can't be compared", d.Version, version)
+	case semver.Compare(have, want) == 0:
 		return Carried, ""
 	}
 	return NotCarried, ""
@@ -250,6 +285,11 @@ func (e *Engine) assessGoSymbols(ctx context.Context, inv *heimdallv1alpha1.Imag
 		a := e.judgeGo(rule, g, img, imgErr, gaps)
 		a.Applied = a.Status == scanner.AssessmentNotAffected && e.applies(rule.ID, nodes.Namespaces)
 		for _, j := range g.findings {
+			// Keep a verdict another rule already reached, unless this
+			// rule found the vulnerable symbols (Affected always wins).
+			if old := rep.Findings[j].Assessment; old != nil && old.Status != scanner.AssessmentUnknown && a.Status != scanner.AssessmentAffected {
+				continue
+			}
 			v := a
 			v.Evidence = slices.Clone(a.Evidence)
 			rep.Findings[j].Assessment = &v
@@ -366,7 +406,9 @@ func (e *Engine) goImage(ctx context.Context, inv *heimdallv1alpha1.ImageInvento
 	}
 	if err != nil {
 		inspectionsTotal.WithLabelValues("error").Inc()
-		e.failures[key] = e.now()
+		if ctx.Err() == nil { // a cancelled run says nothing about the image
+			e.failures[key] = e.now()
+		}
 		return GoImage{}, err
 	}
 	inspectionsTotal.WithLabelValues("success").Inc()

@@ -59,14 +59,20 @@ var ErrNotGo = errors.New("not a readable Go executable")
 func Read(ra io.ReaderAt) (*Info, error) {
 	bi, err := buildinfo.Read(ra)
 	if err != nil {
-		// An ELF file with Go's function tables but no readable build info
-		// is a Go executable that hides its modules (or is damaged): it is
-		// unreadable, not "not Go".
-		if ef, eerr := elf.NewFile(ra); eerr == nil {
-			defer func() { _ = ef.Close() }()
-			if ef.Section(".gopclntab") != nil || ef.Section(".go.buildinfo") != nil {
-				return nil, fmt.Errorf("%w: Go function tables without readable build info: %v", ErrNotGo, err)
-			}
+		// Only an ELF file positively identified as not Go is "not Go".
+		// One without a section table (UPX and similar packers), that
+		// does not parse, or that has Go function tables but unreadable
+		// build info may be a Go executable hiding its modules: unreadable.
+		ef, eerr := elf.NewFile(ra)
+		if eerr != nil {
+			return nil, fmt.Errorf("%w: ELF does not parse: %v", ErrNotGo, eerr)
+		}
+		defer func() { _ = ef.Close() }()
+		if len(ef.Sections) == 0 {
+			return nil, fmt.Errorf("%w: ELF without a section table (packed?): %v", ErrNotGo, err)
+		}
+		if ef.Section(".gopclntab") != nil || ef.Section(".go.buildinfo") != nil {
+			return nil, fmt.Errorf("%w: Go function tables without readable build info: %v", ErrNotGo, err)
 		}
 		return nil, fmt.Errorf("%w: %v", ErrNoBuildInfo, err)
 	}

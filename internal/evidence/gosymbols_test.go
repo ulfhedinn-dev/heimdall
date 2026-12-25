@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 
+	"github.com/ulfhedinn-dev/heimdall/internal/gobin"
 	"github.com/ulfhedinn-dev/heimdall/internal/govulndb"
 	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
 )
@@ -144,7 +146,7 @@ func TestReadGoBinaries(t *testing.T) {
 		_, _ = tw.Write(data)
 	}
 	add("usr/bin/fx", 0o755, goBytes)
-	add("usr/bin/c-tool", 0o755, append([]byte("\x7fELF"), bytes.Repeat([]byte{1}, 200)...))
+	add("usr/bin/c-tool", 0o755, minimalELF())
 	add("usr/bin/script", 0o755, []byte("#!/bin/sh\necho hi\n"+strings.Repeat("x", 100)))
 	add("data/not-exec", 0o644, goBytes)
 	add("usr/bin/huge", 0o755, append([]byte("\x7fELF"), bytes.Repeat([]byte{1}, 5000)...))
@@ -203,7 +205,7 @@ func rebuild(t *testing.T, goBytes []byte) *tar.Reader {
 		data []byte
 	}{
 		{"usr/bin/fx", 0o755, goBytes},
-		{"usr/bin/c-tool", 0o755, append([]byte("\x7fELF"), bytes.Repeat([]byte{1}, 200)...)},
+		{"usr/bin/c-tool", 0o755, minimalELF()},
 		{"usr/bin/script", 0o755, []byte("#!/bin/sh\necho hi\n" + strings.Repeat("x", 100))},
 		{"data/not-exec", 0o644, goBytes},
 	} {
@@ -214,4 +216,96 @@ func rebuild(t *testing.T, goBytes []byte) *tar.Reader {
 	}
 	_ = tw.Close()
 	return tar.NewReader(&buf)
+}
+
+func TestCarriesIsConservativeAboutVersions(t *testing.T) {
+	info := &gobin.Info{GoVersion: "go1.25.3", Path: "example.com/main", Deps: map[string]gobin.Module{
+		"example.com/m":     {Version: "v1.2.3"},
+		"example.com/inc":   {Version: "v2.0.0+incompatible"},
+		"example.com/pseud": {Version: "v0.0.0-20240101000000-abcdef123456"},
+		"example.com/rep":   {Version: "v1.0.0", Replaced: true},
+		"example.com/weird": {Version: "(devel)"},
+	}}
+	for _, c := range []struct {
+		module, version string
+		want            CarryState
+	}{
+		{"stdlib", "1.25.3", Carried},
+		{"stdlib", "go1.25.3", Carried},
+		{"stdlib", "1.25.4", NotCarried},
+		{"stdlib", "garbage", CarryUnknown},
+		{"example.com/m", "1.2.3", Carried},
+		{"example.com/m", "v1.2.4", NotCarried},
+		{"example.com/inc", "v2.0.0", Carried},
+		{"example.com/inc", "v2.0.0+incompatible", Carried},
+		{"example.com/pseud", "v0.0.0-20240101000000-abcdef123456", Carried},
+		{"example.com/pseud", "v0.0.0-20240202000000-abcdef123456", NotCarried},
+		{"example.com/weird", "v1.0.0", CarryUnknown},
+		{"example.com/rep", "v1.0.0", CarryUnknown},
+		{"example.com/main", "v1.0.0", CarryUnknown},
+		{"example.com/absent", "v1.0.0", NotCarried},
+	} {
+		if got, why := carries(info, c.module, c.version); got != c.want {
+			t.Errorf("carries(%s, %s) = %v (%s), want %v", c.module, c.version, got, why, c.want)
+		}
+	}
+	for _, v := range []string{"go1.20", "go1.20.0", "1.20"} {
+		if got, _ := carries(&gobin.Info{GoVersion: "go1.20"}, "stdlib", v); got != Carried {
+			t.Errorf("go1.20 vs %s = %v, want Carried", v, got)
+		}
+	}
+	if got, _ := carries(&gobin.Info{GoVersion: "devel go1.26-abc"}, "stdlib", "1.25.3"); got != CarryUnknown {
+		t.Errorf("development toolchain = %v, want CarryUnknown", got)
+	}
+}
+
+func TestGoSymbolKeepsEarlierVerdict(t *testing.T) {
+	c := newFakeClient(t, node("pi-1", "linux", "arm64"), podOn("a", "pi-1"))
+	key := "CVE-1|stdlib|1.25.3"
+	clean := &fakeGo{img: GoImage{Binaries: []GoBinary{goBin(key, GoQueryResult{State: Carried})}}}
+	e := &Engine{Mode: ModeSuggest, GoSymbols: &GoSymbolRule{ID: "go-symbols", Version: 1, Snapshot: testSnapshot()}, GoBinaries: clean, ScanPlatform: v1.Platform{OS: "linux", Architecture: "arm64"}, Pods: &PodInspector{Pods: c, Objects: c}}
+	rep := reportWith(scanner.Finding{VulnID: "CVE-1", PackageName: "stdlib", Version: "1.25.3", Assessment: &scanner.Assessment{Status: scanner.AssessmentAffected, Rule: "other"}})
+	e.Assess(context.Background(), invWithPods("a"), rep, nil)
+	if rep.Findings[0].Assessment.Rule != "other" {
+		t.Error("an earlier Affected verdict was overwritten by NotAffected")
+	}
+	rep = reportWith(scanner.Finding{VulnID: "CVE-1", PackageName: "stdlib", Version: "1.25.3", Assessment: &scanner.Assessment{Status: scanner.AssessmentNotAffected, Rule: "other"}})
+	e.GoBinaries = &fakeGo{img: GoImage{Binaries: []GoBinary{goBin(key, GoQueryResult{State: Carried, Hits: []string{"x"}})}}}
+	e.cacheReset()
+	e.Assess(context.Background(), invWithPods("a"), rep, nil)
+	if rep.Findings[0].Assessment.Status != scanner.AssessmentAffected {
+		t.Error("Affected from the symbol rule must win over an earlier NotAffected")
+	}
+}
+
+func (e *Engine) cacheReset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.gcache, e.failures = nil, nil
+}
+
+// minimalELF is a well-formed ELF64 file with a section table and no Go
+// sections: what a C program looks like to the reader.
+func minimalELF() []byte {
+	le := binary.LittleEndian
+	shstr := []byte("\x00.shstrtab\x00")
+	const ehsize, shentsize = 64, 64
+	b := make([]byte, ehsize, ehsize+len(shstr)+2*shentsize)
+	copy(b, "\x7fELF\x02\x01\x01")
+	le.PutUint16(b[16:], 2)    // ET_EXEC
+	le.PutUint16(b[18:], 0xb7) // EM_AARCH64
+	le.PutUint32(b[20:], 1)
+	le.PutUint64(b[40:], uint64(ehsize+len(shstr))) // shoff
+	le.PutUint16(b[52:], ehsize)
+	le.PutUint16(b[58:], shentsize)
+	le.PutUint16(b[60:], 2) // shnum
+	le.PutUint16(b[62:], 1) // shstrndx
+	b = append(b, shstr...)
+	b = append(b, make([]byte, shentsize)...) // null section
+	sh := make([]byte, shentsize)
+	le.PutUint32(sh[0:], 1) // name
+	le.PutUint32(sh[4:], 3) // SHT_STRTAB
+	le.PutUint64(sh[24:], ehsize)
+	le.PutUint64(sh[32:], uint64(len(shstr)))
+	return append(b, sh...)
 }

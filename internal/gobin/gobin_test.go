@@ -155,3 +155,15 @@ func TestGoBinaryWithoutBuildInfoIsUnreadableNotForeign(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNotGo (unreadable Go), not ErrNoBuildInfo", err)
 	}
 }
+
+func TestPackedOrBrokenELFIsUnreadableNotForeign(t *testing.T) {
+	// A section-less ELF (what a packer leaves) must not be "not Go".
+	hdr := make([]byte, 64)
+	copy(hdr, "\x7fELF\x02\x01\x01")
+	hdr[16], hdr[18] = 2, 0xb7 // ET_EXEC, EM_AARCH64
+	hdr[52], hdr[54] = 64, 56  // ehsize, phentsize
+	_, err := Read(bytes.NewReader(hdr))
+	if !errors.Is(err, ErrNotGo) || errors.Is(err, ErrNoBuildInfo) {
+		t.Fatalf("section-less ELF: err = %v, want ErrNotGo", err)
+	}
+}
