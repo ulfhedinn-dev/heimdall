@@ -177,3 +177,42 @@ func TestOwnerInferredWhenParentGone(t *testing.T) {
 		t.Errorf("owners = %+v", got.Status.Owners)
 	}
 }
+
+func TestBarePodIsItsOwnOwner(t *testing.T) {
+	ctx := context.Background()
+	pod := testPod("scratch", "debug-shell", "pod-uid", map[string]string{"main": digestA})
+	c := newClient(t, pod)
+	r := &PodReconciler{Client: c, InventoryNamePrefix: "img-", Clock: func() time.Time { return clock0 }}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "scratch", Name: pod.Name}}); err != nil {
+		t.Fatal(err)
+	}
+	got := getInv(t, c, r.inventoryNameForDigest(digestA))
+	if len(got.Status.Owners) != 1 || got.Status.Owners[0].Kind != "Pod" || got.Status.Owners[0].Name != "debug-shell" || got.Status.Owners[0].Namespace != "scratch" {
+		t.Errorf("owners = %+v", got.Status.Owners)
+	}
+	// Gone a minute later: the record stays.
+	if err := c.Delete(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "scratch", Name: pod.Name}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getInv(t, c, r.inventoryNameForDigest(digestA)); got.Status.Active || len(got.Status.Owners) != 1 {
+		t.Errorf("after delete: active=%v owners=%+v", got.Status.Active, got.Status.Owners)
+	}
+}
+
+func TestNonControllerOwnerReferenceIsUsed(t *testing.T) {
+	ctx := context.Background()
+	pod := testPod("ns", "p", "pod-uid", map[string]string{"main": digestA})
+	pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "example.io/v1", Kind: "Widget", Name: "w1", UID: "w-uid"}}
+	c := newClient(t, pod)
+	r := &PodReconciler{Client: c, InventoryNamePrefix: "img-", Clock: func() time.Time { return clock0 }}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "p"}}); err != nil {
+		t.Fatal(err)
+	}
+	got := getInv(t, c, r.inventoryNameForDigest(digestA))
+	if len(got.Status.Owners) != 1 || got.Status.Owners[0].Kind != "Widget" {
+		t.Errorf("owners = %+v", got.Status.Owners)
+	}
+}

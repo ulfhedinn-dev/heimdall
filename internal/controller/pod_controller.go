@@ -615,15 +615,21 @@ func controllerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
 
 // topOwner returns the top-level workload that owns the pod (a CronJob rather
 // than its Job, a Deployment rather than its ReplicaSet). When a parent cannot
-// be read it returns the deepest owner found, and nil for an unowned pod.
+// be read it returns the deepest owner found. A pod with no controller (a
+// bare pod from kubectl run, a debug or test pod) is attributed to its first
+// other owner reference, or to itself, so a short-lived pod still leaves a
+// record of where its image ran.
 //
 // resolved is false when following a parent failed (for example the Job was
 // already garbage collected), so the result may be less specific than a
 // previously recorded owner.
 func (r *PodReconciler) topOwner(ctx context.Context, pod *corev1.Pod) (owner *heimdallv1alpha1.WorkloadRef, resolved bool) {
 	ref := controllerRef(pod.OwnerReferences)
+	if ref == nil && len(pod.OwnerReferences) > 0 {
+		ref = &pod.OwnerReferences[0]
+	}
 	if ref == nil {
-		return nil, true
+		return &heimdallv1alpha1.WorkloadRef{Kind: "Pod", Name: pod.Name, Namespace: pod.Namespace, UID: string(pod.UID)}, true
 	}
 	cur := heimdallv1alpha1.WorkloadRef{Kind: ref.Kind, Name: ref.Name, Namespace: pod.Namespace, UID: string(ref.UID)}
 	for depth := 0; depth < 3; depth++ {
