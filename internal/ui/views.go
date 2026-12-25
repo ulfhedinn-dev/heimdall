@@ -29,6 +29,9 @@ type Row struct {
 	SLABreached bool
 	Namespaces  []string
 	Workloads   []string
+	// SupersededBy is the image the same workload runs now, for an Idle or
+	// Stale image that was replaced by another version of its repository.
+	SupersededBy string
 
 	VulnID      string
 	Severity    string
@@ -56,7 +59,23 @@ type ImageView struct {
 	Report     *heimdallv1alpha1.VulnerabilityReport
 	Counted    bool
 	Namespaces []string
-	Workloads  []string
+	// Workloads are the top-level owners as "namespace/Kind/name": the ones
+	// recorded on the image (kept while it is Idle) and any still running it.
+	Workloads []string
+	// Owners are the same with when each was first and last seen.
+	Owners []OwnerView
+	// SupersededBy is the ref of an Active image of the same repository that
+	// one of this image's owners runs now. Set only for images that are not
+	// Active themselves.
+	SupersededBy string
+}
+
+// OwnerView is one top-level owner of an image.
+type OwnerView struct {
+	Key       string // namespace/Kind/name
+	FirstSeen *time.Time
+	LastSeen  *time.Time
+	Inferred  bool
 }
 
 // Model is the joined, read-only view of the cluster used by every page.
@@ -81,9 +100,10 @@ func BuildModel(invs []heimdallv1alpha1.ImageInventory, reports []heimdallv1alph
 	for i := range invs {
 		inv := &invs[i]
 		v := ImageView{Inv: inv, Report: latest[inv.Spec.ImageDigest], Counted: counts(&inv.Status)}
-		v.Namespaces, v.Workloads = placement(inv)
+		v.Namespaces, v.Workloads, v.Owners = placement(inv)
 		m.Images = append(m.Images, v)
 	}
+	markSuperseded(m.Images)
 	sort.SliceStable(m.Images, func(a, b int) bool {
 		x, y := m.Images[a].Inv, m.Images[b].Inv
 		if x.Spec.ImageRef != y.Spec.ImageRef {
@@ -97,14 +117,46 @@ func BuildModel(invs []heimdallv1alpha1.ImageInventory, reports []heimdallv1alph
 	return m
 }
 
-func placement(inv *heimdallv1alpha1.ImageInventory) (namespaces, workloads []string) {
-	ws := inv.Spec.Workloads
-	if len(ws) == 0 && inv.Status.LastSeenWorkload != nil {
-		ws = []heimdallv1alpha1.WorkloadRef{*inv.Status.LastSeenWorkload}
+func ownerKey(w heimdallv1alpha1.WorkloadRef) string {
+	return w.Namespace + "/" + w.Kind + "/" + w.Name
+}
+
+// placement lists where an image runs or ran. Recorded owners come first: they
+// are top-level and survive the image going Idle. Older inventories fall back
+// to spec.workloads and lastSeenWorkload, and then to the pods' namespaces.
+func placement(inv *heimdallv1alpha1.ImageInventory) (namespaces, workloads []string, owners []OwnerView) {
+	seen := map[string]bool{}
+	for _, o := range inv.Status.Owners {
+		k := ownerKey(o.WorkloadRef)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		v := OwnerView{Key: k, Inferred: o.Inferred}
+		if !o.FirstSeen.IsZero() {
+			t := o.FirstSeen.Time
+			v.FirstSeen = &t
+		}
+		if !o.LastSeen.IsZero() {
+			t := o.LastSeen.Time
+			v.LastSeen = &t
+		}
+		owners = append(owners, v)
+		namespaces = append(namespaces, o.Namespace)
 	}
-	for _, w := range ws {
-		namespaces = append(namespaces, w.Namespace)
-		workloads = append(workloads, w.Namespace+"/"+w.Kind+"/"+w.Name)
+	legacy := inv.Spec.Workloads
+	if inv.Status.LastSeenWorkload != nil {
+		legacy = append(slices.Clone(legacy), *inv.Status.LastSeenWorkload)
+	}
+	for _, w := range legacy {
+		if k := ownerKey(w); !seen[k] {
+			seen[k] = true
+			owners = append(owners, OwnerView{Key: k})
+			namespaces = append(namespaces, w.Namespace)
+		}
+	}
+	for _, o := range owners {
+		workloads = append(workloads, o.Key)
 	}
 	if len(namespaces) == 0 {
 		for _, p := range inv.Spec.Pods {
@@ -113,7 +165,48 @@ func placement(inv *heimdallv1alpha1.ImageInventory) (namespaces, workloads []st
 	}
 	slices.Sort(namespaces)
 	slices.Sort(workloads)
-	return slices.Compact(namespaces), slices.Compact(workloads)
+	return slices.Compact(namespaces), slices.Compact(workloads), owners
+}
+
+// markSuperseded flags each Idle or Stale image that one of its owners has
+// replaced: an Active image of the same repository runs under the same owner.
+func markSuperseded(images []ImageView) {
+	type key struct{ repo, owner string }
+	active := map[key]string{} // -> image ref, the first in sort order is not needed, any is fine
+	for _, v := range images {
+		if v.Inv.Status.State != heimdallv1alpha1.StateActive {
+			continue
+		}
+		for _, w := range v.Workloads {
+			k := key{v.Inv.Spec.ImageRepository, w}
+			if cur, ok := active[k]; !ok || v.Inv.Spec.ImageRef < cur {
+				active[k] = v.Inv.Spec.ImageRef
+			}
+		}
+	}
+	for i := range images {
+		v := &images[i]
+		if v.Inv.Status.State == heimdallv1alpha1.StateActive || v.Inv.Spec.ImageRepository == "" {
+			continue
+		}
+		for _, w := range v.Workloads {
+			if ref, ok := active[key{v.Inv.Spec.ImageRepository, w}]; ok && ref != "" {
+				v.SupersededBy = ref
+				break
+			}
+		}
+	}
+}
+
+// WorkloadCount is the number of distinct top-level owners in rows.
+func WorkloadCount(rows []Row) int {
+	seen := map[string]bool{}
+	for _, r := range rows {
+		for _, w := range r.Workloads {
+			seen[w] = true
+		}
+	}
+	return len(seen)
 }
 
 // Verdict classifies a finding's assessment.
@@ -143,7 +236,7 @@ func (v ImageView) Rows() []Row {
 		f := &v.Report.Spec.Findings[i]
 		r := Row{
 			ImageRef: inv.Spec.ImageRef, Digest: inv.Spec.ImageDigest, State: string(inv.Status.State),
-			Namespaces: v.Namespaces, Workloads: v.Workloads,
+			Namespaces: v.Namespaces, Workloads: v.Workloads, SupersededBy: v.SupersededBy,
 			VulnID: f.VulnID, Severity: string(f.Severity), Package: f.PackageName, Version: f.Version,
 			FixedIn: f.FixedIn, Title: f.Title, URL: safeURL(f.PrimaryURL), Target: f.Target,
 			Verdict: Verdict(f.Assessment), sevRank: sevRank[f.Severity],

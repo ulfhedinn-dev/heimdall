@@ -4,12 +4,15 @@ All routes sit behind the Access JWT middleware (see ui-auth.md); only `/healthz
 
 | Route | Shows |
 |---|---|
-| `/` | Eliminated (retired) vs left to act on, per-image table |
+| `/` | Eliminated (retired) vs left to act on, per-image table with owners. Active images only; `?idle=1` adds Idle/Stale ones |
 | `/vulnerabilities` | Open findings (not retired). Filters: `severity`, `fixable=yes\|no`, `sla=breached`, `state=Active\|Idle\|Stale`; `group=image\|workload\|namespace` |
 | `/verdicts` | Retired, suggested and Unknown findings with rule, justification and evidence (`kind=unknown\|suggested\|retired`) |
 | `/images/sha256:<digest>` | One image: inventory, SLA, workloads, scanner info, every finding |
 
 Notes:
+- Owners are top-level workloads (Deployment, StatefulSet, CronJob...) from `status.owners`, which the operator keeps while an image is Idle. Older inventories fall back to `spec.workloads` and `lastSeenWorkload`; images with none show as "unattributed".
+- An Idle or Stale image is marked **superseded by** `<image>` when an owner of it now runs an Active image of the same repository.
+- The open-vulnerabilities page reports how many distinct top-level workloads are affected.
 - Only counted images (scanned, not Historical) appear in the lists; image detail works for any digest.
 - SLA is per image (`status.exposure.slaBreached`), not per finding.
 - With `group=workload|namespace`, an image running in several workloads appears under each.
