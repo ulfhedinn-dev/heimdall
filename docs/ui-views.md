@@ -11,7 +11,7 @@ All routes sit behind the Access JWT middleware (see ui-auth.md); only `/healthz
 
 Notes:
 - Owners are top-level workloads (Deployment, StatefulSet, CronJob...) from `status.owners`, which the operator keeps while an image is Idle. Older inventories fall back to `spec.workloads` and `lastSeenWorkload`; images with none show as "unattributed".
-- An Idle or Stale image is marked **superseded by** `<image>` when an owner of it now runs an Active image of the same repository.
+- An Idle or Stale image is marked **superseded by** `<image>` when an owner of it now runs an Active image of the same repository. An Active image counts only the workloads running it now; if several Active images match, the one that sorts first by reference is named.
 - The open-vulnerabilities page reports how many distinct top-level workloads are affected.
 - Only counted images (scanned, not Historical) appear in the lists; image detail works for any digest.
 - SLA is per image (`status.exposure.slaBreached`), not per finding.

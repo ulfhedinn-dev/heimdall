@@ -52,7 +52,7 @@ func TestSupersededAndOwners(t *testing.T) {
 func TestPlacementFallsBackToLegacyAndDedupes(t *testing.T) {
 	i := ownedInv("a", "r/x:1", heimdallv1alpha1.StateIdle, heimdallv1alpha1.WorkloadRef{Kind: "CronJob", Namespace: "b", Name: "j"})
 	i.Spec.Workloads = []heimdallv1alpha1.WorkloadRef{{Kind: "CronJob", Namespace: "b", Name: "j"}}
-	i.Status.LastSeenWorkload = &heimdallv1alpha1.WorkloadRef{Kind: "Deployment", Namespace: "w", Name: "api"}
+	i.Spec.Workloads = append(i.Spec.Workloads, heimdallv1alpha1.WorkloadRef{Kind: "Deployment", Namespace: "w", Name: "api"})
 	_, ws, owners := placement(i)
 	if len(ws) != 2 || len(owners) != 2 {
 		t.Errorf("workloads = %v owners = %+v", ws, owners)
@@ -79,5 +79,36 @@ func TestOverviewDefaultsToActive(t *testing.T) {
 	}
 	if !strings.Contains(all, "reg/job:2") || !strings.Contains(all, "batch/CronJob/j") {
 		t.Errorf("idle=1 should list Idle images with owners:\n%s", all)
+	}
+}
+
+// A workload that once ran an Active image but no longer does must not make
+// that image supersede its older ones, nor be counted as affected.
+func TestSupersededUsesCurrentOwnersOfActiveImage(t *testing.T) {
+	a := heimdallv1alpha1.WorkloadRef{Kind: "Deployment", Namespace: "n", Name: "a"}
+	b := heimdallv1alpha1.WorkloadRef{Kind: "Deployment", Namespace: "n", Name: "b"}
+	active := ownedInv("a", "r/x:2", heimdallv1alpha1.StateActive, a, b) // a ran it once; only b runs it now
+	active.Spec.Workloads = []heimdallv1alpha1.WorkloadRef{b}
+	idle := ownedInv("b", "r/x:1", heimdallv1alpha1.StateIdle, a)
+	m := BuildModel([]heimdallv1alpha1.ImageInventory{*active, *idle}, nil)
+	for _, v := range m.Images {
+		switch v.Inv.Spec.ImageRef {
+		case "r/x:1":
+			if v.SupersededBy != "" {
+				t.Errorf("idle image superseded by %q via a historical owner", v.SupersededBy)
+			}
+		case "r/x:2":
+			if len(v.Workloads) != 1 || v.Workloads[0] != "n/Deployment/b" || len(v.Owners) != 2 {
+				t.Errorf("workloads = %v owners = %+v", v.Workloads, v.Owners)
+			}
+		}
+	}
+}
+
+func TestLastSeenWorkloadOnlyWhenNothingElse(t *testing.T) {
+	i := ownedInv("a", "r/x:1", heimdallv1alpha1.StateIdle, heimdallv1alpha1.WorkloadRef{Kind: "CronJob", Namespace: "b", Name: "j"})
+	i.Status.LastSeenWorkload = &heimdallv1alpha1.WorkloadRef{Kind: "Deployment", Namespace: "w", Name: "stale"}
+	if _, ws, _ := placement(i); len(ws) != 1 {
+		t.Errorf("workloads = %v, want only the recorded owner", ws)
 	}
 }

@@ -101,6 +101,17 @@ func BuildModel(invs []heimdallv1alpha1.ImageInventory, reports []heimdallv1alph
 		inv := &invs[i]
 		v := ImageView{Inv: inv, Report: latest[inv.Spec.ImageDigest], Counted: counts(&inv.Status)}
 		v.Namespaces, v.Workloads, v.Owners = placement(inv)
+		// An Active image belongs to the workloads running it now, not to
+		// every workload that ever did: that is what supersession and the
+		// affected-workload count need. Owners keeps the history.
+		if inv.Status.State == heimdallv1alpha1.StateActive && len(inv.Spec.Workloads) > 0 {
+			v.Workloads = nil
+			for _, w := range inv.Spec.Workloads {
+				v.Workloads = append(v.Workloads, ownerKey(w))
+			}
+			slices.Sort(v.Workloads)
+			v.Workloads = slices.Compact(v.Workloads)
+		}
 		m.Images = append(m.Images, v)
 	}
 	markSuperseded(m.Images)
@@ -144,9 +155,11 @@ func placement(inv *heimdallv1alpha1.ImageInventory) (namespaces, workloads []st
 		owners = append(owners, v)
 		namespaces = append(namespaces, o.Namespace)
 	}
-	legacy := inv.Spec.Workloads
-	if inv.Status.LastSeenWorkload != nil {
-		legacy = append(slices.Clone(legacy), *inv.Status.LastSeenWorkload)
+	// Inventories from before owners were recorded: spec.workloads, and
+	// lastSeenWorkload only when that is empty (it can lag behind).
+	legacy := slices.Clone(inv.Spec.Workloads)
+	if len(owners) == 0 && len(legacy) == 0 && inv.Status.LastSeenWorkload != nil {
+		legacy = append(legacy, *inv.Status.LastSeenWorkload)
 	}
 	for _, w := range legacy {
 		if k := ownerKey(w); !seen[k] {
