@@ -90,8 +90,34 @@ func recordOwner(owners []heimdallv1alpha1.OwnerRecord, ref heimdallv1alpha1.Wor
 	return owners, true
 }
 
+// hasRealOwner reports whether owners holds anything but bare pods.
+func hasRealOwner(owners []heimdallv1alpha1.OwnerRecord) bool {
+	for _, o := range owners {
+		if !isBarePod(o.WorkloadRef) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropBarePods removes bare-pod stand-ins from owners.
+func dropBarePods(owners []heimdallv1alpha1.OwnerRecord) ([]heimdallv1alpha1.OwnerRecord, bool) {
+	out := owners[:0]
+	for _, o := range owners {
+		if !isBarePod(o.WorkloadRef) {
+			out = append(out, o)
+		}
+	}
+	return out, len(out) != len(owners)
+}
+
+// sortOwners orders owners newest first, with bare pods after real owners so
+// the cap evicts them first.
 func sortOwners(owners []heimdallv1alpha1.OwnerRecord) {
 	sort.SliceStable(owners, func(i, j int) bool {
+		if bi, bj := isBarePod(owners[i].WorkloadRef), isBarePod(owners[j].WorkloadRef); bi != bj {
+			return bj
+		}
 		if !owners[i].LastSeen.Equal(&owners[j].LastSeen) {
 			return owners[i].LastSeen.After(owners[j].LastSeen.Time)
 		}

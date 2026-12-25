@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
 )
@@ -202,17 +203,62 @@ func TestBarePodIsItsOwnOwner(t *testing.T) {
 	}
 }
 
-func TestNonControllerOwnerReferenceIsUsed(t *testing.T) {
+// A debug pod running the same image as a StatefulSet must not displace it.
+func TestBarePodsNeverDisplaceRealOwners(t *testing.T) {
 	ctx := context.Background()
-	pod := testPod("ns", "p", "pod-uid", map[string]string{"main": digestA})
-	pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "example.io/v1", Kind: "Widget", Name: "w1", UID: "w-uid"}}
-	c := newClient(t, pod)
-	r := &PodReconciler{Client: c, InventoryNamePrefix: "img-", Clock: func() time.Time { return clock0 }}
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "p"}}); err != nil {
-		t.Fatal(err)
+	yes := true
+	sts := testPod("ns", "db-0", "sts-pod-uid", map[string]string{"main": digestA})
+	sts.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "db", UID: "sts-uid", Controller: &yes}}
+	objs := []client.Object{sts}
+	for i := 0; i < maxOwners+5; i++ {
+		objs = append(objs, testPod("ns", fmt.Sprintf("dbg-%d", i), fmt.Sprintf("dbg-uid-%d", i), map[string]string{"main": digestA}))
+	}
+	c := newClient(t, objs...)
+	now := clock0
+	r := &PodReconciler{Client: c, InventoryNamePrefix: "img-", Clock: func() time.Time { return now }}
+	reconcile := func(name string) {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: name}}); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Hour)
+	}
+	// Bare pods first, then the real owner, then more bare pods.
+	for i := 0; i < 3; i++ {
+		reconcile(fmt.Sprintf("dbg-%d", i))
+	}
+	reconcile("db-0")
+	for i := 3; i < maxOwners+5; i++ {
+		reconcile(fmt.Sprintf("dbg-%d", i))
 	}
 	got := getInv(t, c, r.inventoryNameForDigest(digestA))
-	if len(got.Status.Owners) != 1 || got.Status.Owners[0].Kind != "Widget" {
-		t.Errorf("owners = %+v", got.Status.Owners)
+	if w := got.Status.LastSeenWorkload; w == nil || w.Kind != "StatefulSet" {
+		t.Errorf("lastSeenWorkload = %+v, want the StatefulSet", w)
+	}
+	if len(got.Spec.Workloads) != 1 || got.Spec.Workloads[0].Kind != "StatefulSet" {
+		t.Errorf("spec.workloads = %+v, want only the StatefulSet", got.Spec.Workloads)
+	}
+	found := false
+	for _, o := range got.Status.Owners {
+		found = found || o.Kind == "StatefulSet"
+		if o.Kind == podKind {
+			t.Errorf("bare pod %s recorded next to a real owner", o.Name)
+		}
+	}
+	if !found {
+		t.Errorf("owners = %+v, want the StatefulSet", got.Status.Owners)
+	}
+}
+
+func TestBarePodsEvictedFirstAtCap(t *testing.T) {
+	var owners []heimdallv1alpha1.OwnerRecord
+	ts := clock0
+	for i := 0; i < maxOwners; i++ {
+		owners, _ = recordOwner(owners, wref(podKind, "ns", fmt.Sprintf("p%d", i)), false, ts, ts)
+		ts = ts.Add(time.Hour)
+	}
+	owners, _ = recordOwner(owners, wref("Deployment", "ns", "old"), false, clock0.Add(-24*time.Hour), clock0.Add(-24*time.Hour))
+	if !hasRealOwner(owners) || len(owners) != maxOwners {
+		t.Errorf("a real owner must survive the cap over newer bare pods: %d owners, real=%v", len(owners), hasRealOwner(owners))
 	}
 }
