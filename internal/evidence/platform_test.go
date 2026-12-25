@@ -276,6 +276,27 @@ func TestPlatformRuleOnlyAsksForLibrariesWhenWordSizeMatters(t *testing.T) {
 	}
 }
 
+func TestPlatformRuleUnknownScanPlatformAndNotCovered(t *testing.T) {
+	c := newFakeClient(t, node("pi-1", "linux", "arm64"), podOn("a", "pi-1"))
+	plats := &fakePlatforms{byPlatform: map[string]PlatformImage{"linux/arm64": {OS: "linux", Arch: "arm64"}}}
+	f := scanner.Finding{VulnID: "CVE-2026-39836", PackageName: "stdlib"}
+	e := &Engine{Mode: ModeSuggest, PlatformRules: DefaultPlatformRules(), Platforms: plats, Pods: &PodInspector{Pods: c, Objects: c}}
+	rep := reportWith(f)
+	e.Assess(context.Background(), invWithPods("a"), rep, nil)
+	if a := rep.Findings[0].Assessment; a.Status != scanner.AssessmentUnknown {
+		t.Fatalf("no scan platform: %+v", a)
+	}
+	e.ScanPlatform = v1.Platform{OS: "linux", Architecture: "arm64"}
+	e.pcache = nil
+	rep = reportWith(f)
+	e.Assess(context.Background(), invWithPods("a"), rep, nil)
+	a := rep.Findings[0].Assessment
+	text := strings.Join(a.Evidence, "\n")
+	if a.Status != scanner.AssessmentNotAffected || !strings.Contains(text, "Windows and shipped as files") || !strings.Contains(text, "snapshot:") {
+		t.Fatalf("assessment = %+v", a)
+	}
+}
+
 func TestPlatformRuleOffAndSources(t *testing.T) {
 	for _, r := range DefaultPlatformRules() {
 		if !strings.HasPrefix(r.Source, "https://") || r.Justification == "" || len(r.Packages) == 0 || (len(r.AffectedOS) == 0) == (r.AffectedWordBits == 0) {
