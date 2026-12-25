@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -57,6 +58,13 @@ type Engine struct {
 	Images ImageSource
 	Pods   *PodInspector
 
+	// PlatformRules and Platforms assess CVEs that only affect some
+	// platforms. ScanPlatform is the platform the scanner scans; a verdict
+	// of NotAffected needs the pods to run that platform's image.
+	PlatformRules []PlatformRule
+	Platforms     PlatformSource
+	ScanPlatform  v1.Platform
+
 	// AutoRules retire NotAffected findings of these rule IDs even in
 	// suggest mode.
 	AutoRules map[string]bool
@@ -76,6 +84,7 @@ type Engine struct {
 	// failureBackoff. Searches run one at a time (slot).
 	mu       sync.Mutex
 	cache    map[string]ImageResult
+	pcache   map[string]PlatformImage
 	failures map[string]time.Time
 	slot     chan struct{}
 	slotOnce sync.Once
@@ -107,6 +116,25 @@ func (e *Engine) Assess(ctx context.Context, inv *heimdallv1alpha1.ImageInventor
 		}
 		a := e.assessRule(ctx, inv, auth, rule)
 		log.FromContext(ctx).Info("false-positive rule assessed", "rule", rule.ID, "image", inv.Spec.ImageRef, "status", a.Status, "applied", a.Applied)
+		for _, j := range covered {
+			v := a
+			v.Evidence = append([]string(nil), a.Evidence...)
+			rep.Findings[j].Assessment = &v
+		}
+	}
+	for i := range e.PlatformRules {
+		rule := &e.PlatformRules[i]
+		var covered []int
+		for j, f := range rep.Findings {
+			if rule.Covers(f.VulnID, f.PackageName) {
+				covered = append(covered, j)
+			}
+		}
+		if len(covered) == 0 {
+			continue
+		}
+		a := e.assessPlatformRule(ctx, inv, auth, rule)
+		log.FromContext(ctx).Info("platform rule assessed", "rule", rule.ID, "image", inv.Spec.ImageRef, "status", a.Status, "applied", a.Applied)
 		for _, j := range covered {
 			v := a
 			v.Evidence = append([]string(nil), a.Evidence...)
@@ -162,13 +190,13 @@ func (e *Engine) assessRule(ctx context.Context, inv *heimdallv1alpha1.ImageInve
 		fmt.Sprintf("pods: command, args, env and %d ConfigMap(s) of %s; %s", pods.ConfigMaps, strings.Join(pods.Pods, ", "), secrets),
 		"not covered: values assembled at runtime (string building, reflection), config fetched from services other than those detected, server-side standard_conforming_strings",
 	}
-	a.Applied = e.applies(rule, pods.Namespaces)
+	a.Applied = e.applies(rule.ID, pods.Namespaces)
 	return a
 }
 
 // applies reports whether a NotAffected verdict retires the finding.
-func (e *Engine) applies(rule *Rule, namespaces []string) bool {
-	if e.Mode == ModeAuto || e.AutoRules[rule.ID] {
+func (e *Engine) applies(ruleID string, namespaces []string) bool {
+	if e.Mode == ModeAuto || e.AutoRules[ruleID] {
 		return true
 	}
 	if len(namespaces) == 0 || len(e.AutoNamespaces) == 0 {
@@ -265,4 +293,59 @@ func describeHits(hits []Hit) []string {
 		out = append(out, fmt.Sprintf("%q in %s", h.Pattern, h.Where))
 	}
 	return out
+}
+
+// platformImage inspects the image for one platform, with the same caching,
+// failure backoff and one-at-a-time limit as image searches.
+func (e *Engine) platformImage(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, auth authn.Authenticator, rule *PlatformRule, plat v1.Platform, libs []string) (PlatformImage, error) {
+	key := fmt.Sprintf("%s|%s/%s|%s|%d", inv.Spec.ImageDigest, plat.OS, plat.Architecture, rule.ID, rule.Version)
+	if res, err, ok := e.pcached(key); ok {
+		return res, err
+	}
+	timeout := e.ImageTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	ictx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	e.slotOnce.Do(func() { e.slot = make(chan struct{}, 1) })
+	select {
+	case e.slot <- struct{}{}:
+		defer func() { <-e.slot }()
+	case <-ictx.Done():
+		return PlatformImage{}, fmt.Errorf("another image search is still running")
+	}
+	if res, err, ok := e.pcached(key); ok {
+		return res, err
+	}
+	res, err := e.Platforms.InspectPlatform(ictx, inv.Spec.ImageRef, inv.Spec.ImageDigest, auth, plat, libs)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pcache == nil || len(e.pcache) >= maxCachedImages {
+		e.pcache = map[string]PlatformImage{}
+	}
+	if e.failures == nil || len(e.failures) >= maxCachedImages {
+		e.failures = map[string]time.Time{}
+	}
+	if err != nil {
+		inspectionsTotal.WithLabelValues("error").Inc()
+		e.failures[key] = e.now()
+		return PlatformImage{}, err
+	}
+	inspectionsTotal.WithLabelValues("success").Inc()
+	delete(e.failures, key)
+	e.pcache[key] = res
+	return res, nil
+}
+
+func (e *Engine) pcached(key string) (PlatformImage, error, bool) { //nolint:revive // the bool reports a cache hit
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if res, ok := e.pcache[key]; ok {
+		return res, nil, true
+	}
+	if at, ok := e.failures[key]; ok && e.now().Sub(at) < failureBackoff {
+		return PlatformImage{}, fmt.Errorf("search failed at %s; retried after %s", at.UTC().Format(time.RFC3339), failureBackoff), true
+	}
+	return PlatformImage{}, nil, false
 }

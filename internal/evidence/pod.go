@@ -315,3 +315,65 @@ func sortedKeys[V any](m map[string]V) []string {
 func (pi *podInspection) gap(format string, args ...any) {
 	pi.res.Gaps = append(pi.res.Gaps, fmt.Sprintf(format, args...))
 }
+
+// NodeInfo is a node running some of an image's pods.
+type NodeInfo struct {
+	Name string
+	OS   string // status.nodeInfo.operatingSystem
+	Arch string // status.nodeInfo.architecture
+	Pods []string
+}
+
+// NodeResult is the nodes the pods running an image are on.
+type NodeResult struct {
+	Nodes      []NodeInfo // sorted by name
+	Namespaces []string   // namespaces of the pods, sorted
+	Gaps       []string
+}
+
+// Nodes looks up the node of every pod in refs. Nodes are read on demand
+// through Objects (needs get on nodes).
+func (p *PodInspector) Nodes(ctx context.Context, refs []heimdallv1alpha1.PodRef) NodeResult {
+	var res NodeResult
+	byNode := map[string]*NodeInfo{}
+	namespaces := map[string]bool{}
+	done := map[string]bool{}
+	for _, ref := range refs {
+		if ref.ContainerKind == "ephemeralContainer" {
+			continue
+		}
+		id := ref.Namespace + "/" + ref.Name
+		if done[id] {
+			continue
+		}
+		done[id] = true
+		var pod corev1.Pod
+		if err := p.Pods.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &pod); err != nil {
+			if !apierrors.IsNotFound(err) {
+				res.Gaps = append(res.Gaps, fmt.Sprintf("pod %s: %v", id, err))
+			}
+			continue
+		}
+		if pod.Spec.NodeName == "" {
+			res.Gaps = append(res.Gaps, fmt.Sprintf("pod %s is not scheduled to a node", id))
+			continue
+		}
+		n := byNode[pod.Spec.NodeName]
+		if n == nil {
+			var node corev1.Node
+			if err := p.Objects.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, &node); err != nil {
+				res.Gaps = append(res.Gaps, fmt.Sprintf("node %s of pod %s: %v", pod.Spec.NodeName, id, err))
+				continue
+			}
+			n = &NodeInfo{Name: node.Name, OS: node.Status.NodeInfo.OperatingSystem, Arch: node.Status.NodeInfo.Architecture}
+			byNode[node.Name] = n
+		}
+		n.Pods = append(n.Pods, id)
+		namespaces[ref.Namespace] = true
+	}
+	for _, name := range sortedKeys(byNode) {
+		res.Nodes = append(res.Nodes, *byNode[name])
+	}
+	res.Namespaces = sortedKeys(namespaces)
+	return res
+}
