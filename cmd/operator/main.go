@@ -259,6 +259,10 @@ func main() {
 	}
 
 	// Pod controller: builds the inventory.
+	if err := (&controller.OwnerBackfill{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to set up OwnerBackfill")
+		os.Exit(1)
+	}
 	if err := (&controller.PodReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up PodReconciler")
 		os.Exit(1)

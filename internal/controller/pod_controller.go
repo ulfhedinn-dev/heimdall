@@ -205,6 +205,7 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 		ContainerKind: c.Kind,
 	}
 
+	var legacy []heimdallv1alpha1.WorkloadRef
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, inv, func() error {
 		if inv.Labels == nil {
 			inv.Labels = map[string]string{}
@@ -214,9 +215,13 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 		inv.Spec.ImageDigest = c.Digest
 		inv.Spec.Pods = upsertPodRef(inv.Spec.Pods, podRef)
 		inv.Spec.ImageRepository = imageRepository(c.Image)
-		if wref := workloadRefFromPod(pod); wref != nil {
-			inv.Spec.Workloads = upsertWorkloadRef(inv.Spec.Workloads, *wref)
+		// spec.workloads lists the top-level owners running the image now,
+		// not the Jobs and ReplicaSets under them.
+		legacy = inv.Spec.Workloads
+		if owner != nil {
+			inv.Spec.Workloads = upsertWorkloadRef(inv.Spec.Workloads, *owner)
 		}
+		inv.Spec.Workloads, _ = collapseWorkloads(inv.Spec.Workloads)
 		inv.Labels["heimdall.ulfhedinn.dev/image-repo"] = safeRepoLabel(inv.Spec.ImageRepository)
 		return nil
 	})
@@ -227,7 +232,7 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 	// Status subresource: mark active, preserve scan counts, ensure Pending is
 	// set on first write. inv holds the object as just written, which the
 	// informer cache may not have caught up with yet.
-	return r.ensureInventoryStatus(ctx, inv, owner, ownerComplete, pod.Annotations[staleness.OverrideAnnotation])
+	return r.ensureInventoryStatus(ctx, inv, owner, ownerComplete, legacy, pod.Annotations[staleness.OverrideAnnotation])
 }
 
 // lastSeenWriteInterval throttles lastSeen writes so pod status churn does not
@@ -235,7 +240,7 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 // images with running pods, and deactivation stamps it exactly.
 const lastSeenWriteInterval = 5 * time.Minute
 
-func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool, override string) error {
+func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool, legacy []heimdallv1alpha1.WorkloadRef, override string) error {
 	changed := false
 	now := r.now()
 	if !inv.Status.Active {
@@ -271,6 +276,26 @@ func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdall
 	if owner != nil && (inv.Status.LastSeenWorkload == nil || (ownerComplete && *inv.Status.LastSeenWorkload != *owner)) {
 		inv.Status.LastSeenWorkload = owner
 		changed = true
+	}
+	// Keep the owners: they outlive the pods, so an Idle image can still be
+	// traced to the workload responsible for it. An owner whose parent could
+	// not be read is rolled up by name and marked inferred.
+	if owner != nil {
+		ref, inferred := *owner, false
+		if !ownerComplete {
+			ref, inferred = inferTopOwner(ref)
+		}
+		var c bool
+		inv.Status.Owners, c = recordOwner(inv.Status.Owners, ref, inferred, now, now)
+		changed = changed || c
+	}
+	if len(legacy) > 0 {
+		// An inventory from before owners were kept: carry over what it recorded.
+		saved := inv.Spec.Workloads
+		inv.Spec.Workloads = legacy
+		_, c := backfillOwners(inv, now)
+		inv.Spec.Workloads = saved
+		changed = changed || c
 	}
 	if override != "" && override != inv.Status.StaleAfterOverride {
 		inv.Status.StaleAfterOverride = override
@@ -480,29 +505,12 @@ func imageRepository(imageRef string) string {
 
 func upsertWorkloadRef(existing []heimdallv1alpha1.WorkloadRef, ref heimdallv1alpha1.WorkloadRef) []heimdallv1alpha1.WorkloadRef {
 	for i := range existing {
-		if existing[i].UID == ref.UID {
+		if sameWorkload(existing[i], ref) {
 			existing[i] = ref
 			return existing
 		}
 	}
 	return append(existing, ref)
-}
-
-// workloadRefFromPod returns a WorkloadRef for the first owner reference on the
-// pod. For Deployment-managed pods this will be a ReplicaSet; for DaemonSet /
-// StatefulSet pods it will be the controller directly.
-func workloadRefFromPod(pod *corev1.Pod) *heimdallv1alpha1.WorkloadRef {
-	for _, ref := range pod.OwnerReferences {
-		if ref.Controller != nil && *ref.Controller {
-			return &heimdallv1alpha1.WorkloadRef{
-				Kind:      ref.Kind,
-				Name:      ref.Name,
-				Namespace: pod.Namespace,
-				UID:       string(ref.UID),
-			}
-		}
-	}
-	return nil
 }
 
 // markSupersededIfUpgraded looks for another active ImageInventory with the
