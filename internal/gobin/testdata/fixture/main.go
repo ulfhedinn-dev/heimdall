@@ -18,5 +18,11 @@ func main() {
 	l := &gen.List[struct{ X q.T }]{}
 	l.Push(struct{ X q.T }{})
 	m := gen.Map([]*q.T{{N: 1}}, func(x *q.T) *q.T { x.N++; return x })
-	fmt.Println(l.Len(), len(m), inl.Tiny(len(os.Args)), f(), v.ViaIface())
+	tl := &gen.List[struct {
+		X int `json:"a)b]("`
+	}]{}
+	tl.Push(struct {
+		X int `json:"a)b]("`
+	}{})
+	fmt.Println(tl.Len(), l.Len(), len(m), inl.Tiny(len(os.Args)), f(), v.ViaIface())
 }

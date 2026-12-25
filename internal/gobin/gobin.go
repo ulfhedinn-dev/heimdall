@@ -157,13 +157,20 @@ func indexNUL(b []byte) int {
 	return -1
 }
 
+// unparsed is recorded for a package when one of its names could not be
+// parsed reliably; Has then answers true for the whole package, because a
+// name that cannot be understood might be the symbol asked about.
+const unparsed = "\x00unparsed"
+
 // splitName splits a linker symbol name into the package path and a
 // normalised symbol: "(*T).M" and "(T).M" become "T.M", and generic
 // instantiation brackets are dropped. Type arguments can contain slashes,
-// dots, parentheses and spaces ("List[go.shape.struct { X a/b.T }]"), so the
-// package path is looked for only before the first '[' or '('. It ends at
-// the first dot after the last slash of that head (the linker escapes dots
-// in the last element).
+// dots, parentheses, spaces and quoted struct tags
+// ("List[go.shape.struct { X a/b.T \"json:\\\"a)b\\\"\" }]"), so the package
+// path is looked for only before the first '[' or '(' and brackets are
+// matched outside quoted strings. The package path ends at the first dot
+// after the last slash of that head (the linker escapes dots in the last
+// element). When the symbol part cannot be parsed, sym is unparsed.
 func splitName(n string) (pkg, sym string, ok bool) {
 	head := n
 	if i := strings.IndexAny(n, "[("); i >= 0 {
@@ -181,47 +188,87 @@ func splitName(n string) (pkg, sym string, ok bool) {
 		return "", "", false
 	}
 	if strings.HasPrefix(rest, "(") {
-		depth, closeAt := 0, -1
-	scan:
-		for i, c := range rest {
-			switch c {
-			case '(':
-				depth++
-			case ')':
-				depth--
-				if depth == 0 {
-					closeAt = i
-					break scan
-				}
+		closeAt := matchClose(rest, 0)
+		if closeAt < 0 {
+			return pkg, unparsed, true
+		}
+		recv, okr := stripGenerics(rest[1:closeAt])
+		tail, okt := stripGenerics(rest[closeAt+1:])
+		if !okr || !okt {
+			return pkg, unparsed, true
+		}
+		return pkg, strings.TrimPrefix(recv, "*") + tail, true
+	}
+	sym, ok = stripGenerics(rest)
+	if !ok {
+		return pkg, unparsed, true
+	}
+	return pkg, sym, true
+}
+
+// matchClose returns the index of the bracket closing the one at s[open],
+// skipping quoted strings, or -1 if it is not closed.
+func matchClose(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			i = skipQuoted(s, i)
+			if i < 0 {
+				return -1
+			}
+		case '(', '[':
+			depth++
+		case ')', ']':
+			depth--
+			if depth == 0 {
+				return i
+			}
+			if depth < 0 {
+				return -1
 			}
 		}
-		if closeAt < 0 {
-			return "", "", false
-		}
-		rest = strings.TrimPrefix(stripGenerics(rest[1:closeAt]), "*") + rest[closeAt+1:]
 	}
-	return pkg, stripGenerics(rest), true
+	return -1
+}
+
+// skipQuoted returns the index of the quote closing the one at s[i], or -1.
+func skipQuoted(s string, i int) int {
+	for i++; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
 }
 
 func unescape(p string) string { return strings.ReplaceAll(p, "%2e", ".") }
 
-func stripGenerics(s string) string {
-	if !strings.Contains(s, "[") {
-		return s
+// stripGenerics removes bracketed type arguments. ok is false if brackets
+// are unbalanced or a quoted string is unterminated.
+func stripGenerics(s string) (string, bool) {
+	if !strings.ContainsAny(s, "[\"") {
+		return s, true
 	}
 	var b strings.Builder
-	depth := 0
-	for _, c := range s {
-		switch {
-		case c == '[':
-			depth++
-		case c == ']' && depth > 0:
-			depth--
-		case depth == 0:
-			b.WriteRune(c)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			c := matchClose(s, i)
+			if c < 0 {
+				return "", false
+			}
+			i = c
+		case '"', ']':
+			return "", false
+		default:
+			b.WriteByte(s[i])
 		}
 	}
-	return b.String()
+	return b.String(), true
 }
 
 // stdVendor is the prefix the standard library gives its vendored x/ modules.
@@ -243,6 +290,9 @@ func (i *Info) HasPackage(pkg string) bool {
 // ("Func.func1", "Type.Method-fm") count: they are part of its code.
 func (i *Info) Has(pkg, sym string) bool {
 	for _, p := range []string{pkg, stdVendor + pkg} {
+		if _, bad := i.pkgs[p][unparsed]; bad {
+			return true
+		}
 		for name := range i.pkgs[p] {
 			if name == sym || strings.HasPrefix(name, sym+".") || strings.HasPrefix(name, sym+"-") {
 				return true

@@ -63,6 +63,11 @@ func TestReadSymbols(t *testing.T) {
 			if !info.Has("example.com/fixture/gen", "List.Push") || !info.Has("example.com/fixture/gen", "Map") {
 				t.Error("generic instantiation with a cross-package type argument not found")
 			}
+			// The tagged instantiation must not hide List.Len/Push (checked above
+			// for the cross-package shape); no name may have failed to parse.
+			if _, bad := info.pkgs["example.com/fixture/gen"][unparsed]; bad {
+				t.Error("a name in the fixture could not be parsed")
+			}
 			if !info.Plausible() {
 				t.Error("Plausible() false for a normal build")
 			}
@@ -92,17 +97,32 @@ func TestReadRejectsNonGo(t *testing.T) {
 
 func TestSplitName(t *testing.T) {
 	for in, want := range map[string][3]string{
-		"net/http.(*Server).Serve":                        {"net/http", "Server.Serve", "ok"},
-		"golang.org/x/net/idna.ToASCII":                   {"golang.org/x/net/idna", "ToASCII", "ok"},
-		"gopkg.in/yaml%2ev3.Unmarshal":                    {"gopkg.in/yaml.v3", "Unmarshal", "ok"},
-		"example.com/p.Map[go.shape.int]":                 {"example.com/p", "Map", "ok"},
-		"example.com/p.(*List[go.shape.int]).Push":        {"example.com/p", "List.Push", "ok"},
-		"vendor/golang.org/x/net/idna.(*Profile).process": {"vendor/golang.org/x/net/idna", "Profile.process", "ok"},
-		"runtime": {"", "", ""},
+		"net/http.(*Server).Serve":                                    {"net/http", "Server.Serve", "ok"},
+		"golang.org/x/net/idna.ToASCII":                               {"golang.org/x/net/idna", "ToASCII", "ok"},
+		"gopkg.in/yaml%2ev3.Unmarshal":                                {"gopkg.in/yaml.v3", "Unmarshal", "ok"},
+		"example.com/p.Map[go.shape.int]":                             {"example.com/p", "Map", "ok"},
+		"example.com/p.(*List[go.shape.int]).Push":                    {"example.com/p", "List.Push", "ok"},
+		"vendor/golang.org/x/net/idna.(*Profile).process":             {"vendor/golang.org/x/net/idna", "Profile.process", "ok"},
+		`main.(*List[go.shape.struct { X int "json:\"a)b\"" }]).Push`: {"main", "List.Push", "ok"},
+		`main.F[go.shape.struct { X int "json:\"a]b\"" }].func1`:      {"main", "F.func1", "ok"},
+		`main.(*List[go.shape.struct { X int "json:\"(\"" }]).Push`:   {"main", "List.Push", "ok"},
+		`main.(*List[go.shape.struct { X int "unterminated }]).Push`:  {"main", unparsed, "ok"},
+		"main.(*List[go.shape.int).Push":                              {"main", unparsed, "ok"},
+		"runtime":                                                     {"", "", ""},
 	} {
 		pkg, sym, ok := splitName(in)
 		if (want[2] == "ok") != ok || pkg != want[0] || sym != want[1] {
 			t.Errorf("splitName(%q) = %q, %q, %v; want %v", in, pkg, sym, ok, want)
 		}
+	}
+}
+
+func TestHasFailsClosedOnUnparsedNames(t *testing.T) {
+	info := &Info{pkgs: map[string]map[string]struct{}{"p": {unparsed: {}}, "q": {"A": {}}}}
+	if !info.Has("p", "Anything") {
+		t.Error("package with an unparsed name must answer present")
+	}
+	if info.Has("q", "B") || !info.Has("q", "A") {
+		t.Error("normal package behaviour changed")
 	}
 }
