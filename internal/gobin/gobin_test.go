@@ -1,6 +1,8 @@
 package gobin
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,5 +126,32 @@ func TestHasFailsClosedOnUnparsedNames(t *testing.T) {
 	}
 	if info.Has("q", "B") || !info.Has("q", "A") {
 		t.Error("normal package behaviour changed")
+	}
+}
+
+func TestGoBinaryWithoutBuildInfoIsUnreadableNotForeign(t *testing.T) {
+	f := build(t)
+	b, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	magic := []byte("\xff Go buildinf:")
+	i := bytes.Index(b, magic)
+	if i < 0 {
+		t.Fatal("build info magic not found in the fixture")
+	}
+	b[i] = 0 // damage the magic, as a tool hiding build info would
+	path := filepath.Join(t.TempDir(), "hidden")
+	if err := os.WriteFile(path, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close() }()
+	_, err = Read(h)
+	if !errors.Is(err, ErrNotGo) || errors.Is(err, ErrNoBuildInfo) {
+		t.Fatalf("err = %v, want ErrNotGo (unreadable Go), not ErrNoBuildInfo", err)
 	}
 }
