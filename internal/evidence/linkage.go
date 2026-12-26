@@ -52,6 +52,11 @@ type LinkageRule struct {
 	// Executables are programs of the vulnerable packages; a pod, script or
 	// image config that names one can start the vulnerable code.
 	Executables []string
+	// OwnDirs are directory prefixes holding the vulnerable packages' own
+	// plugins and modules. A file there that links the library but that no
+	// executable reaches is loaded by the package's own code (only when the
+	// library is loaded), so it is not treated as a plugin loaded by name.
+	OwnDirs []string
 	// StaticUnknown makes a statically linked executable Unknown. Set it
 	// when the vulnerable code could be linked into any executable (a C
 	// library).
@@ -76,6 +81,53 @@ func (r *LinkageRule) Covers(vulnID, pkg string) bool {
 
 func (r *LinkageRule) isLibrary(f *LinkageFile) bool {
 	return (f.Soname != "" && slices.Contains(r.Libraries, f.Soname)) || slices.Contains(r.Libraries, path.Base(f.Path))
+}
+
+// inOwnDir reports whether a path is in one of the packages' own plugin
+// directories. Their files are part of the package and name its programs and
+// libraries in log strings and error messages.
+func (r *LinkageRule) inOwnDir(p string) bool {
+	return slices.ContainsFunc(r.OwnDirs, func(d string) bool { return strings.HasPrefix(p, d) })
+}
+
+// libDir matches a file directly in a system library directory
+// (/usr/lib64/x.so, /usr/lib/x86_64-linux-gnu/x.so), not in a subdirectory.
+var libDir = regexp.MustCompile(`^/(usr/)?lib(64)?/([a-z0-9_]+-linux-[a-z0-9]+/)?[^/]+$`)
+
+// sameFamily reports whether a file is part of the library's own family: its
+// name starts with a stem that names a shared object ("libssl.so": another
+// version, libssl.so.1.1), or with another stem and the file is in a system
+// library directory (the package's own libraries, libdcerpc.so.0 for Samba).
+// A file elsewhere with such a name is not exempt.
+func (r *LinkageRule) sameFamily(f *LinkageFile) bool {
+	base := path.Base(f.Path)
+	return slices.ContainsFunc(r.Stems, func(s string) bool {
+		return strings.HasPrefix(base, s) && (strings.HasSuffix(s, ".so") || libDir.MatchString(f.Path))
+	})
+}
+
+// terms are the names whose appearance as data matters for this rule: the
+// library stems, the package programs and the entry points (a prefix without
+// its "*").
+func (r *LinkageRule) terms() map[string]bool {
+	out := map[string]bool{}
+	for _, t := range slices.Concat(r.Stems, r.Executables) {
+		out[t] = true
+	}
+	for _, s := range r.Symbols {
+		out[strings.TrimSuffix(s, "*")] = true
+	}
+	return out
+}
+
+func ownMentions(own map[string]bool, found []string) []string {
+	var out []string
+	for _, f := range found {
+		if own[f] {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // matchSymbol reports whether a symbol is one of the rule's entry points.
@@ -137,7 +189,17 @@ var sambaLibs = LinkageRule{
 		"libldb.so.2", "libsmbclient.so.0", "libsamba-util.so.0", "libsmbconf.so.0", "libsamba-hostconfig.so.0",
 		"libndr.so.4", "libndr-samba.so.4", "libsamba-credentials.so.1", "libsamdb.so.0",
 	},
-	Stems: []string{"libldb.so", "libsmbclient.so", "libsamba-util.so", "libsmbconf.so", "libsamba-hostconfig.so", "libndr.so", "libndr-samba.so", "libsamba-credentials.so", "libsamdb.so"},
+	// Stems are the names of the package's own libraries: they are searched
+	// as data (dlopen), and a file named like one is part of the package.
+	Stems: []string{
+		"libldb", "libsmbclient", "libsamba-", "libsmbconf", "libsmbldap", "libsmb-", "libndr", "libdcerpc", "libnetapi",
+		"libsamdb", "libwbclient", "libgensec", "libauth-samba", "libcli-",
+	},
+	OwnDirs: []string{
+		"/usr/lib64/ldb2/", "/usr/lib/ldb2/", "/usr/lib64/samba/", "/usr/lib/samba/",
+		"/usr/lib/x86_64-linux-gnu/ldb/", "/usr/lib/aarch64-linux-gnu/ldb/",
+		"/usr/lib/x86_64-linux-gnu/samba/", "/usr/lib/aarch64-linux-gnu/samba/",
+	},
 	Executables: []string{
 		"smbclient", "rpcclient", "smbtree", "smbget", "smbcacls", "nmblookup", "samba-tool", "winbindd", "smbd", "nmbd",
 		"ldbsearch", "ldbadd", "ldbmodify", "ldbdel", "ldbedit", "ldbrename",
@@ -185,8 +247,9 @@ var muslRegcomp = LinkageRule{
 	VulnIDs:   []string{"CVE-2026-107891"},
 	Packages:  []string{"musl"},
 	Libraries: muslLibraries(),
-	Stems:     []string{"libc.musl-", "ld-musl-"},
-	Symbols:   []string{"regcomp"},
+	// No stems: every musl executable names its loader (ld-musl-*) as its
+	// interpreter, and nothing loads the C library by name.
+	Symbols: []string{"regcomp"},
 	// Any executable can have musl linked in statically.
 	StaticUnknown: true,
 	Condition:     "a program compiling regular expressions with regcomp",
@@ -220,7 +283,7 @@ type LinkageQuery struct {
 // ffiMarkers say that a file may load a library by a short or computed name.
 var ffiMarkers = []string{
 	"ctypes", "cffi", "find_library", "ffi_lib", "fiddle", "ffi.load", "ffi-napi", "node-ffi", "koffi",
-	"native.load", "system.loadlibrary", "jna", "dynamiclibrary", "libloading", "dlopen", "dl.open", "loadlibrary",
+	"native.load", "system.loadlibrary", "com/sun/jna", "com.sun.jna", "jna.library.path", "dynamiclibrary", "libloading", "dlopen", "dl.open", "loadlibrary",
 }
 
 // maxFFIListed is how many files with FFI markers are listed.
@@ -251,6 +314,7 @@ type LinkageImage struct {
 	FFIFiles       []string        // files other than ELF files with FFI markers (at most maxFFIListed)
 	FFICount       int             // how many such files there are
 	MetadataFiles  int             // package databases, documentation and headers not searched for names
+	StdlibFiles    int             // scripting languages' own standard library files, not searched
 	ConfigMentions []string        // terms found in the image config
 	// Unreadable are ELF files that could not be read ("path: reason") and
 	// Gaps other things not inspected. Either makes a verdict Unknown.
@@ -281,8 +345,27 @@ type LinkageSource interface {
 // native libraries through bindings or FFI.
 var runtimeName = regexp.MustCompile(`^(python[0-9.]*|pypy[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*|lua[0-9.]*|luajit[0-9.]*|java|dotnet)$`)
 
+// buildTool matches the program names of compilers and build tools.
+var buildTool = regexp.MustCompile(`^((x86_64|aarch64)-[a-z0-9-]+-)?(gcc|g\+\+|cc|cpp|c\+\+|c99|clang|tcc|make|gmake|pkg-config|pkgconf|cmake|ninja|ld|ld\.[a-z]+|as|go|rustc|cargo|javac)(-[0-9.]+)?$`)
+
 // bindingDirs are path fragments of language bindings and their packages.
 var bindingDirs = []string{"python", "site-packages", "dist-packages", "perl", "ruby", "gems", "node_modules", "/php", "lua", "jni", "/jvm/", "/java/", "dotnet"}
+
+// LinkageImageVerdict is what an image alone shows for a rule (pods are not
+// inspected): "Affected", "Unknown" or "NotAffected", with the lines behind
+// it. It is for validation tools; the engine does the same and then adds the
+// pod checks.
+func LinkageImageVerdict(r *LinkageRule, img LinkageImage) (status string, lines []string) {
+	v := evalLinkage(r, img)
+	switch {
+	case len(v.affected) > 0:
+		return "Affected", v.affected
+	case len(v.unknown) > 0:
+		slices.Sort(v.unknown)
+		return "Unknown", slices.Compact(v.unknown)
+	}
+	return "NotAffected", v.checked
+}
 
 // linkageVerdict is what an image shows for one rule.
 type linkageVerdict struct {
@@ -326,27 +409,42 @@ func evalLinkage(rule *LinkageRule, img LinkageImage) linkageVerdict {
 	} else {
 		reached, orphans := reachedBy(img, providers)
 		v.affected = append(v.affected, reached...)
+		ownDirs := 0
 		for _, o := range orphans {
+			if rule.inOwnDir(o) ||
+				rule.sameFamily(&LinkageFile{Path: o}) {
+				ownDirs++
+				continue
+			}
 			v.unknown = append(v.unknown, fmt.Sprintf("%s links the library, but no executable reaches it (a plugin or module loaded by name?)", o))
 		}
-		v.checked = append(v.checked, "no executable reaches the library through DT_NEEDED, and every ELF file linking it is itself reached from an executable")
+		check := "no executable reaches the library through DT_NEEDED, and every ELF file linking it is itself reached from an executable"
+		if ownDirs > 0 {
+			check += fmt.Sprintf(" (except %d file(s) that belong to the packages themselves, loaded only through the library)", ownDirs)
+		}
+		v.checked = append(v.checked, check)
 	}
 
-	// 2. Names as data: dlopen, dlsym and exec by name.
-	seen := map[string]bool{}
+	// 2. Names as data: dlopen, dlsym and exec by name. The image search
+	// covers the terms of every rule; only this rule's own count here.
+	own := rule.terms()
 	for i := range img.Files {
 		f := &img.Files[i]
-		if isProvider(i) || len(f.Mentions) == 0 {
+		// The library names itself, and so do its other versions (libssl.so.1.1).
+		if isProvider(i) || rule.sameFamily(f) || rule.inOwnDir(f.Path) {
 			continue
 		}
-		seen[f.Path] = true
-		v.unknown = append(v.unknown, fmt.Sprintf("%s contains %s (dlopen, dlsym or exec by name)", f.Path, strings.Join(limit(f.Mentions, 4), ", ")))
+		if m := ownMentions(own, f.Mentions); len(m) > 0 {
+			v.unknown = append(v.unknown, fmt.Sprintf("%s contains %s (dlopen, dlsym or exec by name)", f.Path, strings.Join(limit(m, 4), ", ")))
+		}
 	}
 	for _, s := range img.Scripts {
-		v.unknown = append(v.unknown, fmt.Sprintf("script %s contains %s", s.Path, strings.Join(limit(s.Mentions, 4), ", ")))
+		if m := ownMentions(own, s.Mentions); len(m) > 0 {
+			v.unknown = append(v.unknown, fmt.Sprintf("file %s contains %s", s.Path, strings.Join(limit(m, 4), ", ")))
+		}
 	}
-	if len(img.ConfigMentions) > 0 {
-		v.unknown = append(v.unknown, "the image config (command, environment or health check) contains "+strings.Join(limit(img.ConfigMentions, 4), ", "))
+	if m := ownMentions(own, img.ConfigMentions); len(m) > 0 {
+		v.unknown = append(v.unknown, "the image config (command, environment or health check) contains "+strings.Join(limit(m, 4), ", "))
 	}
 	v.checked = append(v.checked, "no ELF file, script or image config names the library, an entry point or a package program as data")
 
@@ -363,6 +461,21 @@ func evalLinkage(rule *LinkageRule, img LinkageImage) linkageVerdict {
 		}
 		if len(static) > 0 {
 			v.unknown = append(v.unknown, fmt.Sprintf("%d statically linked executable(s) may contain the code: %s", len(static), strings.Join(limit(static, 5), ", ")))
+		}
+	}
+
+	// 4b. Headers and pkg-config files are not searched for names. With a
+	// compiler or build tool in the image, a program can still be built
+	// from them at runtime.
+	if img.MetadataFiles > 0 {
+		var tools []string
+		for _, f := range img.Files {
+			if b := path.Base(f.Path); buildTool.MatchString(b) {
+				tools = append(tools, f.Path)
+			}
+		}
+		if len(tools) > 0 {
+			v.unknown = append(v.unknown, fmt.Sprintf("build tools are present (%s), so headers and pkg-config files, which were not searched for names, could be used to build a program", strings.Join(limit(tools, 3), ", ")))
 		}
 	}
 
@@ -495,6 +608,10 @@ func runtimeBindings(rule *LinkageRule, img LinkageImage, providers []int) []str
 	return out
 }
 
+// LinkageQueryFor builds the query that answers all of the rules in one read
+// of an image.
+func LinkageQueryFor(rules []*LinkageRule) LinkageQuery { return linkageQuery(rules) }
+
 // linkageQuery builds the query that answers all rules.
 func linkageQuery(rules []*LinkageRule) LinkageQuery {
 	var q LinkageQuery
@@ -619,6 +736,9 @@ func (e *Engine) judgeLinkage(ctx context.Context, inv *heimdallv1alpha1.ImageIn
 		for _, nc := range r.NotCovered {
 			a.Evidence = append(a.Evidence, "not covered: "+nc)
 		}
+		if img.StdlibFiles > 0 {
+			a.Evidence = append(a.Evidence, fmt.Sprintf("%d file(s) of scripting languages' standard libraries were not searched (they hold the FFI machinery; application scripts are searched)", img.StdlibFiles))
+		}
 		if !r.Verified {
 			a.Evidence = append(a.Evidence, "this table entry is not yet verified against the advisory, so the verdict is not applied automatically")
 		}
@@ -691,7 +811,7 @@ func (e *Engine) linkageImage(ctx context.Context, inv *heimdallv1alpha1.ImageIn
 
 // linkageEngineVersion is bumped when the image reading or the evaluation
 // changes, so cached results are recomputed.
-const linkageEngineVersion = 3
+const linkageEngineVersion = 10
 
 func (e *Engine) lcached(key string) (LinkageImage, error, bool) { //nolint:revive // the bool reports a cache hit
 	e.mu.Lock()

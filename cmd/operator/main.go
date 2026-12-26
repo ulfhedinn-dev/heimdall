@@ -80,6 +80,7 @@ type config struct {
 	falsePositiveAutoNamespaces string
 	falsePositiveReadSecrets    bool
 	falsePositiveGoSymbols      bool
+	falsePositiveLinkage        bool
 	goMaxBinaryMiB              int
 	goMaxImageMiB               int
 
@@ -138,6 +139,7 @@ func parseFlags() config {
 	flag.StringVar(&cfg.falsePositiveAutoRules, "false-positive-auto-rules", "", "Comma-separated rule IDs whose not-affected verdicts are applied even in suggest mode.")
 	flag.StringVar(&cfg.falsePositiveAutoNamespaces, "false-positive-auto-namespaces", "", "Comma-separated namespaces: not-affected verdicts are applied in suggest mode when every pod running the image is in one of them.")
 	flag.BoolVar(&cfg.falsePositiveGoSymbols, "false-positive-go-symbols", true, "Rule out Go CVEs when no executable in the image links the symbols the Go vulnerability database names (embedded snapshot, no network). Reads the image's executables one at a time.")
+	flag.BoolVar(&cfg.falsePositiveLinkage, "false-positive-linkage", true, "Rule out native library CVEs (OpenSSL QUIC, zlib gz file API, musl regcomp, samba/ldb) when no ELF file in the image links the library or imports the vulnerable entry points. Reads the image once per digest, one file at a time. Its table is unverified, so its verdicts are shown for review and never applied automatically.")
 	flag.IntVar(&cfg.goMaxBinaryMiB, "false-positive-go-max-binary-mib", 256, "Executables larger than this are not read by the Go symbol rule (the finding stays Unknown).")
 	flag.IntVar(&cfg.goMaxImageMiB, "false-positive-go-max-image-mib", 1024, "Most executable bytes the Go symbol rule reads from one image.")
 	flag.BoolVar(&cfg.falsePositiveReadSecrets, "false-positive-read-secrets", false, "Let false-positive rules search the Secrets a container reads (only match/no match is recorded). When off, a container reading a Secret gets an Unknown verdict.")
@@ -281,6 +283,9 @@ func main() {
 			} else {
 				eng.GoSymbols, eng.GoBinaries = rule, images
 			}
+		}
+		if cfg.falsePositiveLinkage {
+			eng.LinkageRules, eng.LinkageImages = evidence.DefaultLinkageRules(), images
 		}
 		assessor = eng
 	}
