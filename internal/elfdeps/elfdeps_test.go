@@ -21,6 +21,9 @@ type spec struct {
 	rodata   string
 	defined  []string // defined (exported) symbols
 	truncate int
+	trailer  string // bytes after the section table, covered only by a PT_LOAD
+	pie      bool   // set DF_1_PIE
+	noPDyn   bool   // omit PT_DYNAMIC although .dynamic exists
 }
 
 type strtab struct{ b []byte }
@@ -58,6 +61,9 @@ func build(sp spec) []byte {
 	if sp.soname != "" {
 		dyn(elf.DT_SONAME, uint64(dynstr.add(sp.soname)))
 	}
+	if sp.pie {
+		dyn(elf.DT_FLAGS_1, uint64(elf.DF_1_PIE))
+	}
 	dyn(elf.DT_NULL, 0)
 	for _, n := range sp.imports {
 		sym(dynstr.add(n), 0)
@@ -93,25 +99,37 @@ func build(sp spec) []byte {
 	secs[shIdx].data = shstr.b
 
 	var body bytes.Buffer
+	var interpOff, interpLen uint64
 	body.Write(make([]byte, 64))
-	var phdr []byte
-	phnum := 0
+	ph := func(typ elf.ProgType, off, filesz uint64) []byte {
+		var h []byte
+		h = le.AppendUint32(h, uint32(typ))
+		h = le.AppendUint32(h, 4)
+		h = le.AppendUint64(h, off)
+		h = le.AppendUint64(h, 0)
+		h = le.AppendUint64(h, 0)
+		h = le.AppendUint64(h, filesz)
+		h = le.AppendUint64(h, filesz)
+		return le.AppendUint64(h, 1)
+	}
 	if sp.interp {
 		interp := []byte("/lib64/ld-linux-x86-64.so.2\x00")
-		off := body.Len()
+		interpOff = uint64(body.Len())
+		interpLen = uint64(len(interp))
 		body.Write(interp)
-		phdr = le.AppendUint32(phdr, uint32(elf.PT_INTERP))
-		phdr = le.AppendUint32(phdr, 4)
-		phdr = le.AppendUint64(phdr, uint64(off))
-		phdr = le.AppendUint64(phdr, 0)
-		phdr = le.AppendUint64(phdr, 0)
-		phdr = le.AppendUint64(phdr, uint64(len(interp)))
-		phdr = le.AppendUint64(phdr, uint64(len(interp)))
-		phdr = le.AppendUint64(phdr, 1)
-		phnum = 1
+	}
+	phnum := 0
+	if sp.interp {
+		phnum++
+	}
+	if !sp.noDyn && !sp.noPDyn {
+		phnum++
+	}
+	if sp.trailer != "" {
+		phnum++
 	}
 	phoff := body.Len()
-	body.Write(phdr)
+	body.Write(make([]byte, phnum*56))
 	offs := make([]int, len(secs))
 	for i := 1; i < len(secs); i++ {
 		offs[i] = body.Len()
@@ -134,7 +152,19 @@ func build(sp spec) []byte {
 			body.Write(h)
 		}
 	}
+	body.WriteString(sp.trailer)
 	out := body.Bytes()
+	var phs []byte
+	if sp.interp {
+		phs = append(phs, ph(elf.PT_INTERP, interpOff, interpLen)...)
+	}
+	if !sp.noDyn && !sp.noPDyn {
+		phs = append(phs, ph(elf.PT_DYNAMIC, uint64(offs[4]), uint64(len(secs[4].data)))...)
+	}
+	if sp.trailer != "" {
+		phs = append(phs, ph(elf.PT_LOAD, 0, uint64(len(out)))...)
+	}
+	copy(out[phoff:], phs)
 	copy(out, "\x7fELF\x02\x01\x01")
 	le.PutUint16(out[16:], uint16(sp.typ))
 	le.PutUint16(out[18:], 62)
@@ -244,5 +274,49 @@ func TestUnreadable(t *testing.T) {
 		if _, err := read(t, sp); !errors.Is(err, ErrUnreadable) {
 			t.Errorf("%s: err = %v, want ErrUnreadable", name, err)
 		}
+	}
+}
+
+func TestEmptyTermsIgnored(t *testing.T) {
+	info, err := read(t, spec{typ: elf.ET_DYN, rodata: "libldb.so.2"}, "", "")
+	if err != nil || len(info.Mentions) != 0 {
+		t.Fatalf("%v %v", info, err)
+	}
+	info, err = read(t, spec{typ: elf.ET_DYN, rodata: "libldb.so.2"}, "", "libldb.so")
+	if err != nil || !slices.Equal(info.Mentions, []string{"libldb.so"}) {
+		t.Fatalf("%v %v", info, err)
+	}
+}
+
+func TestStaticPIEIsExecutable(t *testing.T) {
+	info, err := read(t, spec{typ: elf.ET_DYN, pie: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Executable || !info.Static {
+		t.Errorf("Executable=%v Static=%v", info.Executable, info.Static)
+	}
+}
+
+func TestDynamicSectionMissingFromProgramHeaders(t *testing.T) {
+	if _, err := read(t, spec{typ: elf.ET_DYN, interp: true, needed: []string{"libssl.so.3"}, noPDyn: true}); !errors.Is(err, ErrUnreadable) {
+		t.Errorf("err = %v, want ErrUnreadable", err)
+	}
+}
+
+func TestMentionInLoadedDataOutsideSections(t *testing.T) {
+	info, err := read(t, spec{typ: elf.ET_DYN, trailer: "..libldb.so.2.."}, "libldb.so")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(info.Mentions, []string{"libldb.so"}) {
+		t.Errorf("Mentions = %v", info.Mentions)
+	}
+}
+
+func TestSectionBeyondEOF(t *testing.T) {
+	b := build(spec{typ: elf.ET_DYN, rodata: "abc"})
+	if _, err := Read(bytes.NewReader(b), 100, []string{"x"}); !errors.Is(err, ErrUnreadable) {
+		t.Errorf("err = %v", err)
 	}
 }
