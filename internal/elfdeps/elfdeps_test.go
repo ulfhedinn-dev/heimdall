@@ -1,0 +1,248 @@
+package elfdeps
+
+import (
+	"bytes"
+	"debug/elf"
+	"encoding/binary"
+	"errors"
+	"slices"
+	"testing"
+)
+
+// spec describes a synthetic little-endian ELF64 file.
+type spec struct {
+	typ      elf.Type
+	interp   bool
+	noDyn    bool // no .dynamic / .dynsym
+	noSect   bool // no section table
+	soname   string
+	needed   []string
+	imports  []string
+	rodata   string
+	defined  []string // defined (exported) symbols
+	truncate int
+}
+
+type strtab struct{ b []byte }
+
+func (s *strtab) add(x string) uint32 {
+	if len(s.b) == 0 {
+		s.b = []byte{0}
+	}
+	off := uint32(len(s.b))
+	s.b = append(s.b, x...)
+	s.b = append(s.b, 0)
+	return off
+}
+
+func build(sp spec) []byte {
+	le := binary.LittleEndian
+	dynstr := &strtab{}
+	dynstr.add("")
+	var dynamic, dynsym []byte
+	dyn := func(tag elf.DynTag, v uint64) {
+		dynamic = le.AppendUint64(dynamic, uint64(tag))
+		dynamic = le.AppendUint64(dynamic, v)
+	}
+	sym := func(name uint32, shndx uint16) {
+		dynsym = le.AppendUint32(dynsym, name)
+		dynsym = append(dynsym, 0x12, 0) // info, other
+		dynsym = le.AppendUint16(dynsym, shndx)
+		dynsym = le.AppendUint64(dynsym, 0)
+		dynsym = le.AppendUint64(dynsym, 0)
+	}
+	sym(0, 0) // null symbol
+	for _, n := range sp.needed {
+		dyn(elf.DT_NEEDED, uint64(dynstr.add(n)))
+	}
+	if sp.soname != "" {
+		dyn(elf.DT_SONAME, uint64(dynstr.add(sp.soname)))
+	}
+	dyn(elf.DT_NULL, 0)
+	for _, n := range sp.imports {
+		sym(dynstr.add(n), 0)
+	}
+	for _, n := range sp.defined {
+		sym(dynstr.add(n), 1)
+	}
+
+	shstr := &strtab{}
+	shstr.add("")
+	type sec struct {
+		name              string
+		typ               elf.SectionType
+		flags             uint64
+		data              []byte
+		link, info        uint32
+		entsize, addralgn uint64
+	}
+	secs := []sec{{}}
+	secs = append(secs, sec{name: ".rodata", typ: elf.SHT_PROGBITS, flags: 2, data: []byte(sp.rodata), addralgn: 1}) // 1
+	if !sp.noDyn {
+		secs = append(secs,
+			sec{name: ".dynstr", typ: elf.SHT_STRTAB, flags: 2, data: dynstr.b, addralgn: 1},                              // 2
+			sec{name: ".dynsym", typ: elf.SHT_DYNSYM, flags: 2, data: dynsym, link: 2, info: 1, entsize: 24, addralgn: 8}, // 3
+			sec{name: ".dynamic", typ: elf.SHT_DYNAMIC, flags: 3, data: dynamic, link: 2, entsize: 16, addralgn: 8})       // 4
+	}
+	secs = append(secs, sec{name: ".shstrtab", typ: elf.SHT_STRTAB, addralgn: 1})
+	shIdx := uint16(len(secs) - 1)
+	names := make([]uint32, len(secs))
+	for i := 1; i < len(secs); i++ {
+		names[i] = shstr.add(secs[i].name)
+	}
+	secs[shIdx].data = shstr.b
+
+	var body bytes.Buffer
+	body.Write(make([]byte, 64))
+	var phdr []byte
+	phnum := 0
+	if sp.interp {
+		interp := []byte("/lib64/ld-linux-x86-64.so.2\x00")
+		off := body.Len()
+		body.Write(interp)
+		phdr = le.AppendUint32(phdr, uint32(elf.PT_INTERP))
+		phdr = le.AppendUint32(phdr, 4)
+		phdr = le.AppendUint64(phdr, uint64(off))
+		phdr = le.AppendUint64(phdr, 0)
+		phdr = le.AppendUint64(phdr, 0)
+		phdr = le.AppendUint64(phdr, uint64(len(interp)))
+		phdr = le.AppendUint64(phdr, uint64(len(interp)))
+		phdr = le.AppendUint64(phdr, 1)
+		phnum = 1
+	}
+	phoff := body.Len()
+	body.Write(phdr)
+	offs := make([]int, len(secs))
+	for i := 1; i < len(secs); i++ {
+		offs[i] = body.Len()
+		body.Write(secs[i].data)
+	}
+	shoff := body.Len()
+	if !sp.noSect {
+		for i, s := range secs {
+			var h []byte
+			h = le.AppendUint32(h, names[i])
+			h = le.AppendUint32(h, uint32(s.typ))
+			h = le.AppendUint64(h, s.flags)
+			h = le.AppendUint64(h, 0)
+			h = le.AppendUint64(h, uint64(offs[i]))
+			h = le.AppendUint64(h, uint64(len(s.data)))
+			h = le.AppendUint32(h, s.link)
+			h = le.AppendUint32(h, s.info)
+			h = le.AppendUint64(h, s.addralgn)
+			h = le.AppendUint64(h, s.entsize)
+			body.Write(h)
+		}
+	}
+	out := body.Bytes()
+	copy(out, "\x7fELF\x02\x01\x01")
+	le.PutUint16(out[16:], uint16(sp.typ))
+	le.PutUint16(out[18:], 62)
+	le.PutUint32(out[20:], 1)
+	if phnum > 0 {
+		le.PutUint64(out[32:], uint64(phoff))
+	}
+	if !sp.noSect {
+		le.PutUint64(out[40:], uint64(shoff))
+	}
+	le.PutUint16(out[52:], 64)
+	le.PutUint16(out[54:], 56)
+	le.PutUint16(out[56:], uint16(phnum))
+	le.PutUint16(out[58:], 64)
+	if !sp.noSect {
+		le.PutUint16(out[60:], uint16(len(secs)))
+		le.PutUint16(out[62:], shIdx)
+	}
+	if sp.truncate > 0 {
+		out = out[:sp.truncate]
+	}
+	return out
+}
+
+func read(t *testing.T, sp spec, terms ...string) (*Info, error) {
+	t.Helper()
+	b := build(sp)
+	return Read(bytes.NewReader(b), int64(len(b)), terms)
+}
+
+func TestReadDynamicExecutable(t *testing.T) {
+	info, err := read(t, spec{typ: elf.ET_DYN, interp: true, needed: []string{"libssl.so.3", "libc.so.6"}, imports: []string{"SSL_new", "SSL_new_stream", "SSL_new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Executable || info.Static {
+		t.Errorf("Executable=%v Static=%v", info.Executable, info.Static)
+	}
+	if !slices.Equal(info.Needed, []string{"libssl.so.3", "libc.so.6"}) {
+		t.Errorf("Needed = %v", info.Needed)
+	}
+	if !slices.Equal(info.Imports, []string{"SSL_new", "SSL_new_stream"}) {
+		t.Errorf("Imports = %v", info.Imports)
+	}
+}
+
+func TestReadLibraryAndExports(t *testing.T) {
+	info, err := read(t, spec{typ: elf.ET_DYN, soname: "libssl.so.3", needed: []string{"libcrypto.so.3"}, defined: []string{"SSL_new_stream"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Executable || info.Soname != "libssl.so.3" {
+		t.Errorf("Executable=%v Soname=%q", info.Executable, info.Soname)
+	}
+	if len(info.Imports) != 0 {
+		t.Errorf("a defined symbol is not an import: %v", info.Imports)
+	}
+}
+
+func TestStaticExecutable(t *testing.T) {
+	info, err := read(t, spec{typ: elf.ET_EXEC, noDyn: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Static || !info.Executable || len(info.Needed) != 0 {
+		t.Errorf("%+v", info)
+	}
+}
+
+func TestMentionsOnlyOutsideStringTables(t *testing.T) {
+	// "libssl.so.3" is in .dynstr as DT_NEEDED: not a mention. "SSL_new_stream"
+	// is imported (.dynstr again): not a mention. The rodata names are.
+	info, err := read(t, spec{
+		typ: elf.ET_DYN, interp: true, needed: []string{"libssl.so.3"}, imports: []string{"SSL_new_stream"},
+		rodata: "x\x00libldb.so.2\x00y\x00smbclient\x00",
+	}, "libssl.so", "SSL_new_stream", "libldb.so", "smbclient", "absent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"libldb.so", "smbclient"}; !slices.Equal(info.Mentions, want) {
+		t.Errorf("Mentions = %v, want %v", info.Mentions, want)
+	}
+}
+
+func TestMentionAcrossChunkBoundary(t *testing.T) {
+	pad := bytes.Repeat([]byte{'a'}, 1<<20-3)
+	info, err := read(t, spec{typ: elf.ET_DYN, rodata: string(pad) + "libldb.so.2"}, "libldb.so")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(info.Mentions, []string{"libldb.so"}) {
+		t.Errorf("Mentions = %v", info.Mentions)
+	}
+}
+
+func TestNotELF(t *testing.T) {
+	if _, err := Read(bytes.NewReader([]byte("#!/bin/sh\n")), 10, nil); !errors.Is(err, ErrNotELF) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestUnreadable(t *testing.T) {
+	for name, sp := range map[string]spec{
+		"no section table": {typ: elf.ET_EXEC, noSect: true},
+		"truncated":        {typ: elf.ET_DYN, needed: []string{"libc.so.6"}, truncate: 100},
+	} {
+		if _, err := read(t, sp); !errors.Is(err, ErrUnreadable) {
+			t.Errorf("%s: err = %v, want ErrUnreadable", name, err)
+		}
+	}
+}
