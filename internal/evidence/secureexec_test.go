@@ -149,3 +149,27 @@ func TestSecureExecNoPods(t *testing.T) {
 }
 
 func boolp(b bool) *bool { return &b }
+
+func TestSecureExecFilesCountsHardLinks(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, h := range []*tar.Header{
+		{Name: "usr/bin/real", Mode: 0o755, Typeflag: tar.TypeReg},
+		{Name: "usr/bin/su", Mode: 0o4755, Typeflag: tar.TypeLink, Linkname: "usr/bin/real"},
+		{Name: "usr/bin/plain", Mode: 0o755, Typeflag: tar.TypeLink, Linkname: "usr/bin/real"},
+	} {
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	res, err := secureExecFiles(context.Background(), tar.NewReader(&buf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 1 || len(res.Files) != 1 || res.Files[0] != "/usr/bin/su (setuid)" {
+		t.Fatalf("res = %+v", res)
+	}
+}

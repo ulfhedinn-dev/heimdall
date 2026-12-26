@@ -138,7 +138,9 @@ func secureExecFiles(ctx context.Context, tr *tar.Reader) (SecureExecImage, erro
 		if err != nil {
 			return SecureExecImage{}, fmt.Errorf("read image filesystem: %w", err)
 		}
-		if hdr.Typeflag != tar.TypeReg {
+		// Hard links carry their own mode bits and may be the only entry for
+		// a setuid file (the target is listed elsewhere without them).
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeLink {
 			continue
 		}
 		res.Searched++
