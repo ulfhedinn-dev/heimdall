@@ -387,21 +387,14 @@ func inRange(id, module, version string) bool {
 
 // extractPath returns the file to write an extracted executable to. The name
 // comes from the image reference and the archive entry name, which are not
-// trusted, so it keeps only [A-Za-z0-9._-] (anything else, including path
-// separators, becomes '_') and appends a hash of the full name; the result
-// is always a plain file name inside dir.
+// trusted: flatName reduces it to one safe component, a hash of the full name
+// keeps distinct entries apart, and filepath.Base guarantees the result is a
+// direct child of dir.
 func extractPath(dir, prefix, ref, entry string) string {
-	full := ref + "|" + entry
-	safe := strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-':
-			return r
-		}
-		return '_'
-	}, strings.Trim(ref+entry, "/"))
-	if len(safe) > 120 {
-		safe = safe[len(safe)-120:]
+	sum := sha256.Sum256([]byte(ref + "|" + entry))
+	name := flatName(ref + entry)
+	if len(name) > 120 {
+		name = name[len(name)-120:]
 	}
-	sum := sha256.Sum256([]byte(full))
-	return filepath.Join(dir, prefix+strings.TrimLeft(safe, ".")+"-"+hex.EncodeToString(sum[:4]))
+	return filepath.Join(dir, filepath.Base(prefix+name+"-"+hex.EncodeToString(sum[:8])))
 }
