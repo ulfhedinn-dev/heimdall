@@ -76,7 +76,7 @@ func Read(ra io.ReaderAt, size int64, terms []string) (*Info, error) {
 	}
 	hasDynamic := dynProg != nil
 	if hasDynamic {
-		if err := checkDynamicSections(f, dynProg); err != nil {
+		if err := checkDynamicSections(f, ra, dynProg); err != nil {
 			return nil, err
 		}
 	} else if f.SectionByType(elf.SHT_DYNAMIC) != nil {
@@ -131,11 +131,14 @@ func Read(ra io.ReaderAt, size int64, terms []string) (*Info, error) {
 }
 
 // checkDynamicSections verifies that the section headers debug/elf reads the
-// dynamic table, its string table and the dynamic symbols from agree with what
-// the loader uses: PT_DYNAMIC and its DT_STRTAB and DT_SYMTAB. Section headers
-// are not used by the loader and can be edited to hide linkage, so any
-// disagreement means the result cannot be trusted.
-func checkDynamicSections(f *elf.File, dp *elf.Prog) error {
+// dynamic table, its string table and the dynamic symbols from describe the
+// same bytes the loader uses: PT_DYNAMIC, and DT_STRTAB and DT_SYMTAB mapped
+// through PT_LOAD to file offsets. Section headers are not used by the loader
+// and can be edited to hide linkage (a different type, offset or size), so
+// any disagreement means the result cannot be trusted. The number of dynamic
+// symbols the loader sees comes from DT_HASH or DT_GNU_HASH; the symbol
+// section must cover all of them.
+func checkDynamicSections(f *elf.File, ra io.ReaderAt, dp *elf.Prog) error {
 	bad := func(msg string) error {
 		return fmt.Errorf("%w: section headers disagree with PT_DYNAMIC: %s", ErrUnreadable, msg)
 	}
@@ -143,24 +146,120 @@ func checkDynamicSections(f *elf.File, dp *elf.Prog) error {
 	if dyn == nil {
 		return bad("no dynamic section")
 	}
-	if dyn.Offset != dp.Off || dyn.FileSize == 0 || dyn.FileSize > dp.Filesz {
-		return bad("the dynamic section is not the PT_DYNAMIC segment")
+	if dyn.Offset != dp.Off || dyn.FileSize != dp.Filesz || dyn.FileSize == 0 {
+		return bad("the dynamic section is not exactly the PT_DYNAMIC segment")
 	}
 	if int(dyn.Link) >= len(f.Sections) {
 		return bad("dynamic string table index out of range")
 	}
-	strs := f.Sections[dyn.Link]
-	if v, err := f.DynValue(elf.DT_STRTAB); err != nil || len(v) != 1 || v[0] != strs.Addr || strs.Type != elf.SHT_STRTAB {
-		return bad("DT_STRTAB is not the dynamic string table section")
-	}
-	if sym := f.SectionByType(elf.SHT_DYNSYM); sym != nil {
-		if v, err := f.DynValue(elf.DT_SYMTAB); err != nil || len(v) != 1 || v[0] != sym.Addr {
-			return bad("DT_SYMTAB is not the dynamic symbol section")
+	value := func(tag elf.DynTag) (uint64, bool) {
+		v, err := f.DynValue(tag)
+		if err != nil || len(v) != 1 {
+			return 0, false
 		}
-	} else if _, err := f.DynValue(elf.DT_SYMTAB); err == nil {
-		return bad("DT_SYMTAB without a dynamic symbol section")
+		return v[0], true
+	}
+	mapped := func(tag elf.DynTag) (uint64, bool) {
+		addr, ok := value(tag)
+		if !ok {
+			return 0, false
+		}
+		for _, p := range f.Progs {
+			if p.Type == elf.PT_LOAD && addr >= p.Vaddr && addr-p.Vaddr < p.Filesz {
+				return p.Off + (addr - p.Vaddr), true
+			}
+		}
+		return 0, false
+	}
+	strs := f.Sections[dyn.Link]
+	if off, ok := mapped(elf.DT_STRTAB); !ok || strs.Type != elf.SHT_STRTAB || strs.Offset != off {
+		return bad("DT_STRTAB is not the bytes of the dynamic string table section")
+	}
+	if sz, ok := value(elf.DT_STRSZ); !ok || sz != strs.FileSize {
+		return bad("DT_STRSZ is not the size of the dynamic string table section")
+	}
+	symOff, hasSymtab := mapped(elf.DT_SYMTAB)
+	if _, present := value(elf.DT_SYMTAB); present && !hasSymtab {
+		return bad("DT_SYMTAB is not in a loaded segment")
+	}
+	sym := f.SectionByType(elf.SHT_DYNSYM)
+	switch {
+	case sym == nil && !hasSymtab:
+		return nil
+	case sym == nil || !hasSymtab || sym.Offset != symOff:
+		return bad("DT_SYMTAB is not the bytes of the dynamic symbol section")
+	}
+	count, err := symbolCount(f, ra, mapped)
+	if err != nil {
+		return bad(err.Error())
+	}
+	ent := uint64(24)
+	if f.Class == elf.ELFCLASS32 {
+		ent = 16
+	}
+	if sym.FileSize/ent < count {
+		return bad(fmt.Sprintf("the dynamic symbol section holds %d symbols but the hash table lists %d", sym.FileSize/ent, count))
 	}
 	return nil
+}
+
+// symbolCount returns the number of dynamic symbols from DT_HASH (nchain) or
+// DT_GNU_HASH (the end of the last chain).
+func symbolCount(f *elf.File, ra io.ReaderAt, mapped func(elf.DynTag) (uint64, bool)) (uint64, error) {
+	bo := f.ByteOrder
+	word := func(off uint64) (uint32, error) {
+		var b [4]byte
+		if _, err := ra.ReadAt(b[:], int64(off)); err != nil {
+			return 0, fmt.Errorf("hash table unreadable: %v", err)
+		}
+		return bo.Uint32(b[:]), nil
+	}
+	if off, ok := mapped(elf.DT_HASH); ok {
+		n, err := word(off + 4)
+		return uint64(n), err
+	}
+	off, ok := mapped(elf.DT_GNU_HASH)
+	if !ok {
+		return 0, errors.New("no DT_HASH or DT_GNU_HASH to count the dynamic symbols")
+	}
+	nbuckets, err := word(off)
+	if err != nil {
+		return 0, err
+	}
+	symoff, err := word(off + 4)
+	if err != nil {
+		return 0, err
+	}
+	bloom, err := word(off + 8)
+	if err != nil {
+		return 0, err
+	}
+	bw := uint64(8)
+	if f.Class == elf.ELFCLASS32 {
+		bw = 4
+	}
+	buckets := off + 16 + uint64(bloom)*bw
+	chains := buckets + uint64(nbuckets)*4
+	var last uint32
+	for i := uint32(0); i < nbuckets; i++ {
+		v, err := word(buckets + uint64(i)*4)
+		if err != nil {
+			return 0, err
+		}
+		last = max(last, v)
+	}
+	if last < symoff {
+		return uint64(symoff), nil
+	}
+	for i := uint64(last - symoff); ; i++ {
+		v, err := word(chains + i*4)
+		if err != nil {
+			return 0, err
+		}
+		if v&1 != 0 {
+			return uint64(symoff) + i + 1, nil
+		}
+	}
 }
 
 type span struct{ off, end uint64 }

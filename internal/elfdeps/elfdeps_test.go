@@ -11,23 +11,24 @@ import (
 
 // spec describes a synthetic little-endian ELF64 file.
 type spec struct {
-	typ      elf.Type
-	interp   bool
-	noDyn    bool // no .dynamic / .dynsym
-	noSect   bool // no section table
-	soname   string
-	needed   []string
-	imports  []string
-	rodata   string
-	defined  []string // defined (exported) symbols
-	truncate int
-	trailer  string          // bytes after the section table, covered only by a PT_LOAD
-	pie      bool            // set DF_1_PIE
-	noPDyn   bool            // omit PT_DYNAMIC although .dynamic exists
-	noAddrs  bool            // leave DT_STRTAB/DT_SYMTAB out
-	retype   elf.SectionType // retype the .dynamic section header
-	decoy    bool            // point the .dynamic section header elsewhere
-	badStr   bool            // DT_STRTAB does not match the section
+	typ                                              elf.Type
+	interp                                           bool
+	noDyn                                            bool // no .dynamic / .dynsym
+	noSect                                           bool // no section table
+	soname                                           string
+	needed                                           []string
+	imports                                          []string
+	rodata                                           string
+	defined                                          []string // defined (exported) symbols
+	truncate                                         int
+	trailer                                          string          // bytes after the section table, covered only by a PT_LOAD
+	pie                                              bool            // set DF_1_PIE
+	noPDyn                                           bool            // omit PT_DYNAMIC although .dynamic exists
+	noAddrs                                          bool            // leave DT_STRTAB/DT_SYMTAB out
+	retype                                           elf.SectionType // retype the .dynamic section header
+	decoy                                            bool            // point the .dynamic section header elsewhere
+	badStr                                           bool            // DT_STRTAB does not match the section
+	badStrOff, badSymOff, shortDyn, shortSym, noHash bool            // header edits
 }
 
 type strtab struct{ b []byte }
@@ -68,12 +69,18 @@ func build(sp spec) []byte {
 	if sp.pie {
 		dyn(elf.DT_FLAGS_1, uint64(elf.DF_1_PIE))
 	}
-	strtabPos, symtabPos := -1, -1
+	strtabPos, symtabPos, strszPos, hashPos := -1, -1, -1, -1
 	if !sp.noDyn && !sp.noAddrs {
 		strtabPos = len(dynamic)
 		dyn(elf.DT_STRTAB, 0)
 		symtabPos = len(dynamic)
 		dyn(elf.DT_SYMTAB, 0)
+		strszPos = len(dynamic)
+		dyn(elf.DT_STRSZ, 0)
+		if !sp.noHash {
+			hashPos = len(dynamic)
+			dyn(elf.DT_HASH, 0)
+		}
 	}
 	dyn(elf.DT_NULL, 0)
 	for _, n := range sp.imports {
@@ -101,6 +108,16 @@ func build(sp spec) []byte {
 			sec{name: ".dynstr", typ: elf.SHT_STRTAB, flags: 2, data: dynstr.b, addralgn: 1},                              // 2
 			sec{name: ".dynsym", typ: elf.SHT_DYNSYM, flags: 2, data: dynsym, link: 2, info: 1, entsize: 24, addralgn: 8}, // 3
 			sec{name: ".dynamic", typ: elf.SHT_DYNAMIC, flags: 3, data: dynamic, link: 2, entsize: 16, addralgn: 8})       // 4
+	}
+	if !sp.noDyn {
+		var hash []byte
+		hash = le.AppendUint32(hash, 1)
+		hash = le.AppendUint32(hash, uint32(len(dynsym)/24))
+		hash = le.AppendUint32(hash, 0)
+		for i := 0; i < len(dynsym)/24; i++ {
+			hash = le.AppendUint32(hash, 0)
+		}
+		secs = append(secs, sec{name: ".hash", typ: elf.SHT_HASH, flags: 2, data: hash, link: 3, entsize: 4, addralgn: 4}) // 5
 	}
 	secs = append(secs, sec{name: ".shstrtab", typ: elf.SHT_STRTAB, addralgn: 1})
 	shIdx := uint16(len(secs) - 1)
@@ -137,9 +154,7 @@ func build(sp spec) []byte {
 	if !sp.noDyn && !sp.noPDyn {
 		phnum++
 	}
-	if sp.trailer != "" {
-		phnum++
-	}
+	phnum++ // PT_LOAD over the whole file, identity mapped
 	phoff := body.Len()
 	body.Write(make([]byte, phnum*56))
 	offs := make([]int, len(secs))
@@ -148,7 +163,7 @@ func build(sp spec) []byte {
 		body.Write(secs[i].data)
 	}
 	if !sp.noDyn {
-		secs[2].addr, secs[3].addr = uint64(offs[2]), uint64(offs[3])
+		secs[2].addr, secs[3].addr, secs[5].addr = uint64(offs[2]), uint64(offs[3]), uint64(offs[5])
 		if strtabPos >= 0 {
 			v := uint64(offs[2])
 			if sp.badStr {
@@ -156,14 +171,35 @@ func build(sp spec) []byte {
 			}
 			le.PutUint64(secs[4].data[strtabPos+8:], v)
 			le.PutUint64(secs[4].data[symtabPos+8:], uint64(offs[3]))
+			le.PutUint64(secs[4].data[strszPos+8:], uint64(len(secs[2].data)))
+			if hashPos >= 0 {
+				le.PutUint64(secs[4].data[hashPos+8:], uint64(offs[5]))
+			}
 			copy(out0(&body, offs[4]), secs[4].data)
 		}
 		if sp.retype != 0 {
 			secs[4].typ = sp.retype
 		}
-		if sp.decoy {
-			offs[4] = offs[1]
-		}
+	}
+	hoffs := slices.Clone(offs)
+	hsize := make([]int, len(secs))
+	for i := range secs {
+		hsize[i] = len(secs[i].data)
+	}
+	if sp.decoy {
+		hoffs[4] = offs[1]
+	}
+	if sp.badStrOff {
+		hoffs[2] = offs[1]
+	}
+	if sp.badSymOff {
+		hoffs[3] = offs[1]
+	}
+	if sp.shortDyn {
+		hsize[4] -= 16
+	}
+	if sp.shortSym {
+		hsize[3] = 24
 	}
 	shoff := body.Len()
 	if !sp.noSect {
@@ -173,8 +209,8 @@ func build(sp spec) []byte {
 			h = le.AppendUint32(h, uint32(s.typ))
 			h = le.AppendUint64(h, s.flags)
 			h = le.AppendUint64(h, s.addr)
-			h = le.AppendUint64(h, uint64(offs[i]))
-			h = le.AppendUint64(h, uint64(len(s.data)))
+			h = le.AppendUint64(h, uint64(hoffs[i]))
+			h = le.AppendUint64(h, uint64(hsize[i]))
 			h = le.AppendUint32(h, s.link)
 			h = le.AppendUint32(h, s.info)
 			h = le.AppendUint64(h, s.addralgn)
@@ -191,9 +227,7 @@ func build(sp spec) []byte {
 	if !sp.noDyn && !sp.noPDyn {
 		phs = append(phs, ph(elf.PT_DYNAMIC, uint64(offs[4]), uint64(len(secs[4].data)))...)
 	}
-	if sp.trailer != "" {
-		phs = append(phs, ph(elf.PT_LOAD, 0, uint64(len(out)))...)
-	}
+	phs = append(phs, ph(elf.PT_LOAD, 0, uint64(len(out)))...)
 	copy(out[phoff:], phs)
 	copy(out, "\x7fELF\x02\x01\x01")
 	le.PutUint16(out[16:], uint16(sp.typ))
@@ -354,15 +388,20 @@ func TestSectionBeyondEOF(t *testing.T) {
 func out0(b *bytes.Buffer, off int) []byte { return b.Bytes()[off:] }
 
 func TestSectionHeaderTamperingIsUnreadable(t *testing.T) {
-	base := spec{typ: elf.ET_DYN, interp: true, needed: []string{"libssl.so.3"}, rodata: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+	base := spec{typ: elf.ET_DYN, interp: true, needed: []string{"libssl.so.3"}, imports: []string{"SSL_read"}, rodata: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
 	if _, err := read(t, base); err != nil {
 		t.Fatalf("untampered: %v", err)
 	}
 	for name, mod := range map[string]func(*spec){
-		"dynamic section retyped": func(s *spec) { s.retype = elf.SHT_PROGBITS },
-		"decoy dynamic section":   func(s *spec) { s.decoy = true },
-		"DT_STRTAB mismatch":      func(s *spec) { s.badStr = true },
-		"no DT_STRTAB":            func(s *spec) { s.noAddrs = true },
+		"dynamic section retyped":   func(s *spec) { s.retype = elf.SHT_PROGBITS },
+		"decoy dynamic section":     func(s *spec) { s.decoy = true },
+		"DT_STRTAB mismatch":        func(s *spec) { s.badStr = true },
+		"no DT_STRTAB":              func(s *spec) { s.noAddrs = true },
+		"dynstr offset redirected":  func(s *spec) { s.badStrOff = true },
+		"dynsym offset redirected":  func(s *spec) { s.badSymOff = true },
+		"dynamic section shortened": func(s *spec) { s.shortDyn = true },
+		"dynsym section shortened":  func(s *spec) { s.shortSym = true },
+		"no hash table":             func(s *spec) { s.noHash = true },
 	} {
 		sp := base
 		mod(&sp)
