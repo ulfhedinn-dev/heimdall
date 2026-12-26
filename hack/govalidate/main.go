@@ -15,6 +15,8 @@ package main
 import (
 	"archive/tar"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -129,7 +131,7 @@ func validate(ctx context.Context, snap *govulndb.Snapshot, ref string, plat v1.
 				fmt.Fprintf(os.Stderr, "  %s: Go executable not readable: %v\n", hdr.Name, rerr)
 				if extract != "" {
 					_ = os.MkdirAll(extract, 0o755)
-					_ = copyFile(f.Name(), filepath.Join(extract, "UNREADABLE_"+strings.ReplaceAll(strings.Trim(ref+"/"+hdr.Name, "/"), "/", "_")))
+					_ = copyFile(f.Name(), extractPath(extract, "UNREADABLE_", ref, hdr.Name))
 				}
 			}
 			_ = f.Close()
@@ -142,7 +144,7 @@ func validate(ctx context.Context, snap *govulndb.Snapshot, ref string, plat v1.
 			if err := os.MkdirAll(extract, 0o755); err != nil {
 				return err
 			}
-			dst := filepath.Join(extract, strings.ReplaceAll(strings.Trim(ref+path, "/"), "/", "_"))
+			dst := extractPath(extract, "", ref, path)
 			if err := copyFile(f.Name(), dst); err != nil {
 				return err
 			}
@@ -152,6 +154,24 @@ func validate(ctx context.Context, snap *govulndb.Snapshot, ref string, plat v1.
 		_ = os.Remove(f.Name())
 	}
 	return report(ref, d.String(), nbins, unreadable, results, asJSON)
+}
+
+// flatName turns an image reference plus an archive entry name into a single
+// safe file name: every character outside [A-Za-z0-9._-] becomes "_", and
+// leading dots are replaced so the result can never be "." or "..", contain a
+// separator, or be hidden. Archive entry names are untrusted.
+func flatName(s string) string {
+	b := []byte(strings.Trim(s, "/"))
+	for i, c := range b {
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
+		if !ok || (i == 0 && c == '.') {
+			b[i] = '_'
+		}
+	}
+	if len(b) == 0 {
+		return "_"
+	}
+	return string(b)
 }
 
 func copyFile(src, dst string) error {
@@ -363,4 +383,25 @@ func inRange(id, module, version string) bool {
 		}
 	}
 	return !any
+}
+
+// extractPath returns the file to write an extracted executable to. The name
+// comes from the image reference and the archive entry name, which are not
+// trusted, so it keeps only [A-Za-z0-9._-] (anything else, including path
+// separators, becomes '_') and appends a hash of the full name; the result
+// is always a plain file name inside dir.
+func extractPath(dir, prefix, ref, entry string) string {
+	full := ref + "|" + entry
+	safe := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-':
+			return r
+		}
+		return '_'
+	}, strings.Trim(ref+entry, "/"))
+	if len(safe) > 120 {
+		safe = safe[len(safe)-120:]
+	}
+	sum := sha256.Sum256([]byte(full))
+	return filepath.Join(dir, prefix+strings.TrimLeft(safe, ".")+"-"+hex.EncodeToString(sum[:4]))
 }
