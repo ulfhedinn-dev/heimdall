@@ -203,6 +203,14 @@ Where it looks:
 
 It does not see values assembled at runtime (string building, reflection), configuration fetched from services it doesn't detect, or server-side settings.
 
+**Go symbol reachability** (rule `go-symbols`, flag `--false-positive-go-symbols`, on by default; the verdict only suggests unless the mode or `--false-positive-auto-rules` applies it). For a Go CVE in the standard library or a module, Heimdall reads every executable ELF file in the image (one at a time, spooled to a temp file and deleted), takes the Go version and modules from its build info and the function names linked into it from `.gopclntab`, and compares them with the symbols the [Go vulnerability database](https://vuln.go.dev) names for that CVE. The database is an embedded snapshot (`internal/govulndb`, regenerated with `go run ./hack/govulndb`), so there is no extra network access. It works like `govulncheck -mode=binary`, with no call graph:
+
+- **NotAffected**: at least one executable was built with the vulnerable version, every such executable was read, and none links any listed symbol. The evidence lists each executable and how many symbols were checked.
+- **Affected**: any listed symbol (or any function of a package the advisory names whole) is linked in any executable built with the vulnerable version.
+- **Unknown**: the advisory has no symbol list; an executable could not be read, has no readable build info but Go function tables, or has names that look obfuscated; an executable is over `--false-positive-go-max-binary-mib` (256) or the image over `--false-positive-go-max-image-mib` (1024); no executable carries the version; a pod runs on a platform other than the scanned one; or no pod is running. A CVE the snapshot doesn't know gets no verdict.
+
+Not covered: code loaded through plugins or reflection, cgo, functions inlined and optimised away entirely, other languages in the image.
+
 **Modes** (`falsePositives.mode`, flag `--false-positive-mode`):
 
 | Mode | NotAffected verdict |
@@ -307,6 +315,9 @@ Besides the standard controller-runtime metrics:
 | `--false-positive-auto-rules` | | | Rule IDs applied even in suggest mode |
 | `--false-positive-auto-namespaces` | | | Namespaces where verdicts are applied in suggest mode |
 | `--false-positive-read-secrets` | | `false` | Search Secrets a container reads |
+| `--false-positive-go-symbols` | | `true` | Go symbol reachability rule (embedded vulnerability snapshot) |
+| `--false-positive-go-max-binary-mib` | | `256` | Executables larger than this are not read (finding stays Unknown) |
+| `--false-positive-go-max-image-mib` | | `1024` | Most executable bytes read per image |
 
 ## Known limitations (v0.1)
 

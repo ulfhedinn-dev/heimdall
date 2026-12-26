@@ -79,6 +79,9 @@ type config struct {
 	falsePositiveAutoRules      string
 	falsePositiveAutoNamespaces string
 	falsePositiveReadSecrets    bool
+	falsePositiveGoSymbols      bool
+	goMaxBinaryMiB              int
+	goMaxImageMiB               int
 
 	staleAfter        time.Duration
 	maxStaleAfter     time.Duration
@@ -134,6 +137,9 @@ func parseFlags() config {
 	flag.StringVar(&cfg.falsePositiveMode, "false-positive-mode", envOrDefault("HEIMDALL_FALSE_POSITIVE_MODE", "suggest"), "What a not-affected verdict from a false-positive rule does: off (rules don't run), suggest (mark the finding in alerts, keep alerting and counting it) or auto (retire it: no alert, not counted).")
 	flag.StringVar(&cfg.falsePositiveAutoRules, "false-positive-auto-rules", "", "Comma-separated rule IDs whose not-affected verdicts are applied even in suggest mode.")
 	flag.StringVar(&cfg.falsePositiveAutoNamespaces, "false-positive-auto-namespaces", "", "Comma-separated namespaces: not-affected verdicts are applied in suggest mode when every pod running the image is in one of them.")
+	flag.BoolVar(&cfg.falsePositiveGoSymbols, "false-positive-go-symbols", true, "Rule out Go CVEs when no executable in the image links the symbols the Go vulnerability database names (embedded snapshot, no network). Reads the image's executables one at a time.")
+	flag.IntVar(&cfg.goMaxBinaryMiB, "false-positive-go-max-binary-mib", 256, "Executables larger than this are not read by the Go symbol rule (the finding stays Unknown).")
+	flag.IntVar(&cfg.goMaxImageMiB, "false-positive-go-max-image-mib", 1024, "Most executable bytes the Go symbol rule reads from one image.")
 	flag.BoolVar(&cfg.falsePositiveReadSecrets, "false-positive-read-secrets", false, "Let false-positive rules search the Secrets a container reads (only match/no match is recorded). When off, a container reading a Secret gets an Unknown verdict.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -253,7 +259,7 @@ func main() {
 		if err := images.ResetTempDir(); err != nil {
 			setupLog.Error(err, "reset false-positive temp dir; large archives will be reported as not searched")
 		}
-		assessor = &evidence.Engine{
+		eng := &evidence.Engine{
 			Rules:          evidence.DefaultRules(),
 			Mode:           fpMode,
 			Images:         images,
@@ -264,7 +270,17 @@ func main() {
 			AutoRules:      csvSet(cfg.falsePositiveAutoRules),
 			AutoNamespaces: csvSet(cfg.falsePositiveAutoNamespaces),
 			ImageTimeout:   cfg.scanTimeout,
+			GoLimits:       evidence.GoLimits{MaxBinaryBytes: int64(cfg.goMaxBinaryMiB) << 20, MaxImageBytes: int64(cfg.goMaxImageMiB) << 20},
 		}
+		if cfg.falsePositiveGoSymbols {
+			rule, err := evidence.DefaultGoSymbolRule()
+			if err != nil {
+				setupLog.Error(err, "load the embedded Go vulnerability snapshot; the Go symbol rule is off")
+			} else {
+				eng.GoSymbols, eng.GoBinaries = rule, images
+			}
+		}
+		assessor = eng
 	}
 
 	// Pod controller: builds the inventory.

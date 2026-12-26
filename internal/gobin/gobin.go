@@ -46,15 +46,35 @@ type Module struct {
 	Replaced bool
 }
 
-// ErrNotGo means the file is not a Go executable Heimdall can read. The
-// reason says why, and the caller treats the binary as not inspected.
+// ErrNoBuildInfo means the file carries no Go build info: it is not a Go
+// executable (or an obfuscated one). Most ELF files in an image are like this.
+var ErrNoBuildInfo = errors.New("no Go build info")
+
+// ErrNotGo means the file has Go build info but its function names could not
+// be read. The caller must treat the binary as not inspected (Unknown), never
+// as free of a symbol.
 var ErrNotGo = errors.New("not a readable Go executable")
 
 // Read parses a Go ELF executable.
 func Read(ra io.ReaderAt) (*Info, error) {
 	bi, err := buildinfo.Read(ra)
 	if err != nil {
-		return nil, fmt.Errorf("%w: build info: %v", ErrNotGo, err)
+		// Only an ELF file positively identified as not Go is "not Go".
+		// One without a section table (UPX and similar packers), that
+		// does not parse, or that has Go function tables but unreadable
+		// build info may be a Go executable hiding its modules: unreadable.
+		ef, eerr := elf.NewFile(ra)
+		if eerr != nil {
+			return nil, fmt.Errorf("%w: ELF does not parse: %v", ErrNotGo, eerr)
+		}
+		defer func() { _ = ef.Close() }()
+		if len(ef.Sections) == 0 {
+			return nil, fmt.Errorf("%w: ELF without a section table (packed?): %v", ErrNotGo, err)
+		}
+		if ef.Section(".gopclntab") != nil || ef.Section(".go.buildinfo") != nil {
+			return nil, fmt.Errorf("%w: Go function tables without readable build info: %v", ErrNotGo, err)
+		}
+		return nil, fmt.Errorf("%w: %v", ErrNoBuildInfo, err)
 	}
 	info := &Info{GoVersion: bi.GoVersion, Path: bi.Path, Deps: map[string]Module{}}
 	for _, d := range bi.Deps {

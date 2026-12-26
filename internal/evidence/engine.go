@@ -65,6 +65,12 @@ type Engine struct {
 	Platforms     PlatformSource
 	ScanPlatform  v1.Platform
 
+	// GoSymbols rules out Go CVEs by the symbols the image's executables
+	// link. GoBinaries reads the executables; GoLimits bounds the work.
+	GoSymbols  *GoSymbolRule
+	GoBinaries GoBinarySource
+	GoLimits   GoLimits
+
 	// AutoRules retire NotAffected findings of these rule IDs even in
 	// suggest mode.
 	AutoRules map[string]bool
@@ -85,6 +91,7 @@ type Engine struct {
 	mu       sync.Mutex
 	cache    map[string]ImageResult
 	pcache   map[string]PlatformImage
+	gcache   map[string]GoImage
 	failures map[string]time.Time
 	slot     chan struct{}
 	slotOnce sync.Once
@@ -140,6 +147,9 @@ func (e *Engine) Assess(ctx context.Context, inv *heimdallv1alpha1.ImageInventor
 			v.Evidence = append([]string(nil), a.Evidence...)
 			rep.Findings[j].Assessment = &v
 		}
+	}
+	if e.GoSymbols != nil {
+		e.assessGoSymbols(ctx, inv, rep, auth)
 	}
 }
 
