@@ -599,6 +599,11 @@ func TestEvalLinkageOwnDirsAndFamily(t *testing.T) {
 	if verdictOf(v) != "unknown" || !strings.Contains(strings.Join(v.unknown, "\n"), "/opt/app/plugins/x.so") {
 		t.Errorf("plugin elsewhere: %+v", v)
 	}
+	// A plugin named like a stem but outside system library directories is still an orphan.
+	plug := elfLib("/opt/app/libcli-foo.so", "", "libldb.so.2")
+	if got := verdictOf(evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, elfExe("/bin/app"), plug}})); got != "unknown" {
+		t.Errorf("plugin named like a stem: %s", got)
+	}
 	// Files in the package's own directories name its programs in log strings.
 	ownLog := elfLib("/usr/lib64/samba/libsmbd-base-samba4.so", "", "libldb.so.2")
 	ownLog.Mentions = []string{"smbd", "nmbd"}
@@ -629,14 +634,42 @@ func TestReadLinkageStdlibSkippedButNotPackages(t *testing.T) {
 		}
 		return res
 	}
-	for _, p := range []string{"usr/lib/python3.12/ctypes/util.py", "usr/lib/python3/dist-packages-not/x.py", "usr/lib/perl5/5.36/DynaLoader.pm", "usr/lib/ruby/3.1.0/fiddle.rb"} {
+	for _, p := range []string{
+		"usr/lib/python3.12/ctypes/util.py", "usr/local/lib/python3.11/os.py", "usr/lib64/python3.6/ctypes/__init__.py",
+		"usr/share/perl/5.36.0/DynaLoader.pm", "usr/lib/x86_64-linux-gnu/perl/5.36/DynaLoader.pm", "usr/lib/perl5/5.26.1/DynaLoader.pm",
+		"usr/share/perl5/core_perl/DynaLoader.pm", "usr/lib/ruby/3.1.0/fiddle.rb",
+	} {
 		if r := read(p); r.StdlibFiles != 1 || len(r.Scripts) != 0 || r.FFICount != 0 {
 			t.Errorf("%s: %+v", p, r)
 		}
 	}
-	for _, p := range []string{"usr/lib/python3.12/site-packages/app/x.py", "usr/lib/python3/dist-packages/app/x.py", "usr/lib/ruby/gems/3.1.0/gems/ffi/x.rb", "usr/lib/perl5/vendor_perl/Foo.pm", "app/run.py", "usr/lib/python3.12/lib-dynload/x.py"} {
+	for _, p := range []string{
+		"usr/lib/python3.12/site-packages/app/x.py", "usr/lib/python3/dist-packages/app/x.py", "usr/lib/python3/myapp/run.py",
+		"usr/lib/python3-app/x.py", "usr/lib/python3.12/app.py/../../python3.12-extra/x.py", "usr/lib/python3.12/dist-packages-not/x.py",
+		"usr/lib/ruby/gems/3.1.0/gems/ffi/x.rb", "usr/lib/ruby/vendor_ruby/x.rb", "usr/lib/perl5/vendor_perl/Foo.pm",
+		"usr/share/perl5/Net/SSLeay.pm", "usr/lib/x86_64-linux-gnu/perl5/5.36/FFI/Platypus.pm", "usr/lib/x86_64-linux-gnu/perl-base/x.pm",
+		"app/run.py", "usr/lib/python3.12/lib-dynload/x.py",
+	} {
 		if r := read(p); r.StdlibFiles != 0 || len(r.Scripts) != 1 || r.FFICount != 1 {
 			t.Errorf("%s: %+v", p, r)
 		}
+	}
+}
+
+func TestSameFamilyNeedsAnExactStemOrASystemLibDir(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/usr/lib64/libdcerpc.so.0.0.1":         true, // the package's own library in a system dir
+		"/usr/lib/x86_64-linux-gnu/libndr.so.4": true,
+		"/opt/app/libcli-foo.so":                false, // a plugin named like a stem, elsewhere
+		"/usr/lib64/modules/libcli-foo.so":      false, // a subdirectory
+		"/opt/app/libldb-plugin.so":             false,
+	} {
+		if got := sambaLibs.sameFamily(&LinkageFile{Path: p, Soname: "libldb.so.2"}); got != want {
+			t.Errorf("%s: %v, want %v", p, got, want)
+		}
+	}
+	// A stem that names a shared object ("libssl.so") is exact: another version anywhere.
+	if !opensslQUIC.sameFamily(&LinkageFile{Path: "/opt/openssl-1.1/lib/libssl.so.1.1"}) || opensslQUIC.sameFamily(&LinkageFile{Path: "/opt/app/libsslfoo.so", Soname: "libssl.so.3"}) {
+		t.Error("libssl family")
 	}
 }

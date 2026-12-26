@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -85,22 +86,34 @@ var metadataPrefixes = []string{
 	"/usr/lib64/pkgconfig/", "/usr/share/pkgconfig/",
 }
 
-// stdlibPrefixes are the directories of scripting languages' own standard
-// libraries. They mention ctypes, find_library and library names because they
-// are the FFI machinery, which does nothing until an application script calls
-// it, and that script is searched. Packages the application installs
-// (site-packages, dist-packages, gems, vendor and site Perl) are not skipped.
-var stdlibPrefixes = []string{
-	"/usr/lib/python3", "/usr/lib64/python3", "/usr/local/lib/python3", "/usr/lib/pypy3",
-	"/usr/lib/perl5/", "/usr/share/perl/", "/usr/share/perl5/", "/usr/lib/x86_64-linux-gnu/perl", "/usr/lib/aarch64-linux-gnu/perl", "/usr/local/lib/perl5/",
-	"/usr/lib/ruby/", "/usr/lib64/ruby/",
+// stdlibRoots are the standard library directories of scripting languages,
+// with the version in the path. They mention ctypes, find_library and library
+// names because they are the FFI machinery, which does nothing until an
+// application script calls it, and that script is searched. The roots are
+// exact on purpose: Debian's /usr/lib/python3/ and /usr/share/perl5/ are where
+// applications and third-party packages install.
+var stdlibRoots = []*regexp.Regexp{
+	regexp.MustCompile(`^/usr(/local)?/lib(64)?/python3\.[0-9]+/`),
+	regexp.MustCompile(`^/usr(/local)?/lib(64)?/pypy3[.0-9]*/`),
+	regexp.MustCompile(`^/usr/share/perl/[0-9]`),
+	regexp.MustCompile(`^/usr/lib/[a-z0-9_]+-linux-[a-z0-9]+/perl/[0-9]`),
+	regexp.MustCompile(`^/usr(/local)?/(lib|lib64|share)/perl5/(core_perl/)?[0-9]`),
+	regexp.MustCompile(`^/usr/(lib|lib64)/ruby/[0-9]`),
 }
 
-var thirdPartyDirs = []string{"/site-packages/", "/dist-packages/", "/gems/", "/vendor_perl/", "/site_perl/", "/vendor_ruby/", "/site_ruby/", "/lib-dynload/"}
+// isThirdPartyDir reports whether a path component marks packages the image
+// installs for applications: site-packages, dist-packages, vendor and site
+// directories, gems and compiled extension directories.
+func isThirdPartyDir(c string) bool {
+	return strings.HasPrefix(c, "site-") || strings.HasPrefix(c, "site_") || strings.HasPrefix(c, "dist-") ||
+		strings.HasPrefix(c, "vendor") || c == "gems" || c == "lib-dynload"
+}
 
 func isStdlib(p string) bool {
-	return slices.ContainsFunc(stdlibPrefixes, func(pre string) bool { return strings.HasPrefix(p, pre) }) &&
-		!slices.ContainsFunc(thirdPartyDirs, func(d string) bool { return strings.Contains(p, d) })
+	if !slices.ContainsFunc(stdlibRoots, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
+		return false
+	}
+	return !slices.ContainsFunc(strings.Split(p, "/"), isThirdPartyDir)
 }
 
 func isMetadata(p string) bool {

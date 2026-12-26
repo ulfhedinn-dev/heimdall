@@ -90,11 +90,19 @@ func (r *LinkageRule) inOwnDir(p string) bool {
 	return slices.ContainsFunc(r.OwnDirs, func(d string) bool { return strings.HasPrefix(p, d) })
 }
 
-// sameFamily reports whether a file is another version of the library (its
-// name starts with a stem, like libssl.so.1.1 for libssl.so).
+// libDir matches a file directly in a system library directory
+// (/usr/lib64/x.so, /usr/lib/x86_64-linux-gnu/x.so), not in a subdirectory.
+var libDir = regexp.MustCompile(`^/(usr/)?lib(64)?/([a-z0-9_]+-linux-[a-z0-9]+/)?[^/]+$`)
+
+// sameFamily reports whether a file is part of the library's own family: its
+// name starts with a stem that names a shared object ("libssl.so": another
+// version, libssl.so.1.1), or with another stem and the file is in a system
+// library directory (the package's own libraries, libdcerpc.so.0 for Samba).
+// A file elsewhere with such a name is not exempt.
 func (r *LinkageRule) sameFamily(f *LinkageFile) bool {
+	base := path.Base(f.Path)
 	return slices.ContainsFunc(r.Stems, func(s string) bool {
-		return strings.HasPrefix(path.Base(f.Path), s) || strings.HasPrefix(f.Soname, s)
+		return strings.HasPrefix(base, s) && (strings.HasSuffix(s, ".so") || libDir.MatchString(f.Path))
 	})
 }
 
@@ -338,7 +346,7 @@ type LinkageSource interface {
 var runtimeName = regexp.MustCompile(`^(python[0-9.]*|pypy[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*|lua[0-9.]*|luajit[0-9.]*|java|dotnet)$`)
 
 // buildTool matches the program names of compilers and build tools.
-var buildTool = regexp.MustCompile(`^((x86_64|aarch64)-[a-z0-9-]+-)?(gcc|g\+\+|cc|c\+\+|c99|clang|tcc|make|gmake|pkg-config|pkgconf|cmake|ninja)(-[0-9.]+)?$`)
+var buildTool = regexp.MustCompile(`^((x86_64|aarch64)-[a-z0-9-]+-)?(gcc|g\+\+|cc|cpp|c\+\+|c99|clang|tcc|make|gmake|pkg-config|pkgconf|cmake|ninja|ld|ld\.[a-z]+|as|go|rustc|cargo|javac)(-[0-9.]+)?$`)
 
 // bindingDirs are path fragments of language bindings and their packages.
 var bindingDirs = []string{"python", "site-packages", "dist-packages", "perl", "ruby", "gems", "node_modules", "/php", "lua", "jni", "/jvm/", "/java/", "dotnet"}
@@ -404,7 +412,7 @@ func evalLinkage(rule *LinkageRule, img LinkageImage) linkageVerdict {
 		ownDirs := 0
 		for _, o := range orphans {
 			if rule.inOwnDir(o) ||
-				slices.ContainsFunc(rule.Stems, func(st string) bool { return strings.HasPrefix(path.Base(o), st) }) {
+				rule.sameFamily(&LinkageFile{Path: o}) {
 				ownDirs++
 				continue
 			}
@@ -803,7 +811,7 @@ func (e *Engine) linkageImage(ctx context.Context, inv *heimdallv1alpha1.ImageIn
 
 // linkageEngineVersion is bumped when the image reading or the evaluation
 // changes, so cached results are recomputed.
-const linkageEngineVersion = 9
+const linkageEngineVersion = 10
 
 func (e *Engine) lcached(key string) (LinkageImage, error, bool) { //nolint:revive // the bool reports a cache hit
 	e.mu.Lock()
