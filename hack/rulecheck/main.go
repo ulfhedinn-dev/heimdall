@@ -1,8 +1,10 @@
 // Command rulecheck runs the image half of Heimdall's configuration checks
-// (evidence.DefaultRules) on real images and prints, per image and check,
-// what the image search found: hits, runtime-config hints and gaps. Pods are
-// not inspected, so "clean" means only that the image itself does not rule
-// the check out; the operator also searches the pods running it.
+// (evidence.DefaultRules) and secure-exec checks (DefaultSecureExecRules) on
+// real images. For configuration checks it prints what the image search
+// found: hits, runtime-config hints and gaps. For secure-exec checks it lists
+// the setuid, setgid and file-capability files. Pods are not inspected, so
+// "clean" means only that the image itself does not rule the check out; the
+// operator also looks at the pods running it.
 //
 //	go run ./hack/rulecheck -platform linux/arm64 ghcr.io/fluxcd/helm-controller:v1.7.3 ...
 //	go run ./hack/rulecheck -rule busybox-wget-CVE-2026-124747 IMAGE...
@@ -49,6 +51,12 @@ func main() {
 			rules = append(rules, r)
 		}
 	}
+	var secure []evidence.SecureExecRule
+	for _, r := range evidence.DefaultSecureExecRules() {
+		if *only == "" || contains(strings.Split(*only, ","), r.ID) {
+			secure = append(secure, r)
+		}
+	}
 	src := &evidence.RegistryImageSource{Platform: *plat, TempDir: *tmp}
 	failed := false
 	for _, ref := range flag.Args() {
@@ -84,6 +92,24 @@ func main() {
 			}
 			for _, g := range res.Gaps {
 				fmt.Printf("    gap %s\n", g)
+			}
+		}
+		for _, r := range secure {
+			ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+			res, err := src.InspectSecureExec(ctx, ref, digest, auth)
+			cancel()
+			if err != nil {
+				fmt.Printf("%s\t%s\tERROR %v\n", ref, r.ID, err)
+				failed = true
+				continue
+			}
+			verdict := "clean"
+			if res.Count > 0 {
+				verdict = fmt.Sprintf("%d privilege-gaining file(s)", res.Count)
+			}
+			fmt.Printf("%s\t%s\t%s\tfiles=%d\n", ref, r.ID, verdict, res.Searched)
+			for _, f := range res.Files {
+				fmt.Printf("    %s\n", f)
 			}
 		}
 	}

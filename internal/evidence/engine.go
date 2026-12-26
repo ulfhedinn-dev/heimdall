@@ -71,6 +71,12 @@ type Engine struct {
 	GoBinaries GoBinarySource
 	GoLimits   GoLimits
 
+	// SecureExecRules rule out CVEs that need a program gaining privileges
+	// at exec; SecureExecImages lists an image's setuid, setgid and
+	// file-capability files for the scanner's platform (ScanPlatform).
+	SecureExecRules  []SecureExecRule
+	SecureExecImages SecureExecSource
+
 	// AutoRules retire NotAffected findings of these rule IDs even in
 	// suggest mode.
 	AutoRules map[string]bool
@@ -92,6 +98,7 @@ type Engine struct {
 	cache    map[string]ImageResult
 	pcache   map[string]PlatformImage
 	gcache   map[string]GoImage
+	scache   map[string]SecureExecImage
 	failures map[string]time.Time
 	slot     chan struct{}
 	slotOnce sync.Once
@@ -142,6 +149,25 @@ func (e *Engine) Assess(ctx context.Context, inv *heimdallv1alpha1.ImageInventor
 		}
 		a := e.assessPlatformRule(ctx, inv, auth, rule)
 		log.FromContext(ctx).Info("platform rule assessed", "rule", rule.ID, "image", inv.Spec.ImageRef, "status", a.Status, "applied", a.Applied)
+		for _, j := range covered {
+			v := a
+			v.Evidence = append([]string(nil), a.Evidence...)
+			rep.Findings[j].Assessment = &v
+		}
+	}
+	for i := range e.SecureExecRules {
+		rule := &e.SecureExecRules[i]
+		var covered []int
+		for j, f := range rep.Findings {
+			if rule.Covers(f.VulnID, f.PackageName) {
+				covered = append(covered, j)
+			}
+		}
+		if len(covered) == 0 {
+			continue
+		}
+		a := e.assessSecureExec(ctx, inv, auth, rule)
+		log.FromContext(ctx).Info("secure-exec rule assessed", "rule", rule.ID, "image", inv.Spec.ImageRef, "status", a.Status, "applied", a.Applied)
 		for _, j := range covered {
 			v := a
 			v.Evidence = append([]string(nil), a.Evidence...)
