@@ -459,7 +459,7 @@ func TestEngineVerdicts(t *testing.T) {
 			rep := reportWith(pgFinding(), scanner.Finding{VulnID: "CVE-1", PackageName: "openssl"})
 			e.Assess(ctx, testInv(), rep, nil)
 			a := rep.Findings[0].Assessment
-			if a == nil || a.Status != tc.status || a.Applied != tc.applied || a.Rule != rule.ID || a.RuleVersion != 1 || !a.AssessedAt.Equal(now) {
+			if a == nil || a.Status != tc.status || a.Applied != tc.applied || a.Rule != rule.ID || a.RuleVersion != rule.Version || !a.AssessedAt.Equal(now) {
 				t.Fatalf("assessment = %+v", a)
 			}
 			if tc.first != "" && a.Evidence[0] != tc.first && !strings.HasPrefix(a.Evidence[0], tc.first) {

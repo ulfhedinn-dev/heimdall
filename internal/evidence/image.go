@@ -119,14 +119,21 @@ func (s *RegistryImageSource) Inspect(ctx context.Context, imageRef, digest stri
 }
 
 func (s *RegistryImageSource) inspectImage(ctx context.Context, img v1.Image, rule *Rule) (ImageResult, error) {
-	fs := mutate.Extract(img)
-	defer func() { _ = fs.Close() }()
 	w := &walker{
 		ctx:     ctx,
 		rule:    rule,
-		match:   newMatcher(rule.Patterns, rule.UnknownPatterns),
+		match:   rule.matcher(),
 		tempDir: s.tempDir(),
 	}
+	// The image config says what the container runs and with which
+	// environment when the pod does not override it.
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return ImageResult{}, fmt.Errorf("read image config: %w", err)
+	}
+	w.config(cfg)
+	fs := mutate.Extract(img)
+	defer func() { _ = fs.Close() }()
 	tr := tar.NewReader(fs)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -152,6 +159,38 @@ func (s *RegistryImageSource) inspectImage(ctx context.Context, img v1.Image, ru
 		}
 	}
 	return w.res, nil
+}
+
+// config searches the parts of the image config that decide what runs:
+// entrypoint, cmd, env, shell and healthcheck. Labels and the rest are
+// metadata.
+func (w *walker) config(cfg *v1.ConfigFile) {
+	if cfg == nil {
+		return
+	}
+	c := cfg.Config
+	for _, part := range []struct {
+		where string
+		vals  []string
+	}{
+		{"image config entrypoint", c.Entrypoint}, {"image config cmd", c.Cmd}, {"image config shell", c.Shell},
+		{"image config env", c.Env}, {"image config workingDir", []string{c.WorkingDir}},
+	} {
+		w.text(strings.Join(part.vals, " "), part.where)
+	}
+	if c.Healthcheck != nil {
+		w.text(strings.Join(c.Healthcheck.Test, " "), "image config healthcheck")
+	}
+}
+
+// text searches one short value of the image config.
+func (w *walker) text(s, where string) {
+	if s == "" {
+		return
+	}
+	hits, unknown := w.rule.classify(w.match.scanBytes([]byte(s)), where)
+	w.res.Hits = append(w.res.Hits, hits...)
+	w.res.UnknownHits = append(w.res.UnknownHits, unknown...)
 }
 
 type walker struct {

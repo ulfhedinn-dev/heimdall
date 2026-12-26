@@ -45,7 +45,7 @@ const vaultInjectAnnotation = "vault.hashicorp.com/agent-inject"
 
 // Inspect searches the configuration of every container in refs.
 func (p *PodInspector) Inspect(ctx context.Context, refs []heimdallv1alpha1.PodRef, rule *Rule) PodResult {
-	pi := &podInspection{PodInspector: p, ctx: ctx, rule: rule, match: newMatcher(rule.Patterns, rule.UnknownPatterns), seen: map[string]bool{}}
+	pi := &podInspection{PodInspector: p, ctx: ctx, rule: rule, match: rule.matcher(), seen: map[string]bool{}}
 	namespaces := map[string]bool{}
 	done := map[string]bool{}
 	for _, ref := range refs {
@@ -109,6 +109,25 @@ func (pi *podInspection) container(pod *corev1.Pod, c *corev1.Container) {
 	}
 	pi.text(strings.Join(c.Command, " "), where+" command")
 	pi.text(strings.Join(c.Args, " "), where+" args")
+	// Probes and lifecycle hooks run commands in the container too.
+	for _, p := range []struct {
+		name  string
+		probe *corev1.Probe
+	}{{"livenessProbe", c.LivenessProbe}, {"readinessProbe", c.ReadinessProbe}, {"startupProbe", c.StartupProbe}} {
+		if p.probe != nil && p.probe.Exec != nil {
+			pi.text(strings.Join(p.probe.Exec.Command, " "), where+" "+p.name)
+		}
+	}
+	if l := c.Lifecycle; l != nil {
+		for _, h := range []struct {
+			name string
+			hook *corev1.LifecycleHandler
+		}{{"postStart", l.PostStart}, {"preStop", l.PreStop}} {
+			if h.hook != nil && h.hook.Exec != nil {
+				pi.text(strings.Join(h.hook.Exec.Command, " "), where+" "+h.name)
+			}
+		}
+	}
 	for _, e := range c.Env {
 		pi.text(e.Name+"="+e.Value, where+" env "+e.Name)
 		if e.ValueFrom == nil {

@@ -196,9 +196,11 @@ func (e *Engine) assessRule(ctx context.Context, inv *heimdallv1alpha1.ImageInve
 	}
 	a.Evidence = []string{
 		fmt.Sprintf("no reference to %s (patterns %s)", rule.Condition, strings.Join(rule.Patterns, ", ")),
-		fmt.Sprintf("image: %d files and %d archive/compressed entries searched; excluded: %s", img.Files, img.Entries, excludedText(rule)),
-		fmt.Sprintf("pods: command, args, env and %d ConfigMap(s) of %s; %s", pods.ConfigMaps, strings.Join(pods.Pods, ", "), secrets),
-		"not covered: values assembled at runtime (string building, reflection), config fetched from services other than those detected, server-side standard_conforming_strings",
+		fmt.Sprintf("image: entrypoint, cmd, env, %d files and %d archive/compressed entries searched; excluded: %s", img.Files, img.Entries, excludedText(rule)),
+		fmt.Sprintf("pods: command, args, env, probes, lifecycle hooks and %d ConfigMap(s) of %s; %s", pods.ConfigMaps, strings.Join(pods.Pods, ", "), secrets),
+	}
+	if rule.NotCovered != "" {
+		a.Evidence = append(a.Evidence, "not covered: "+rule.NotCovered)
 	}
 	a.Applied = e.applies(rule.ID, pods.Namespaces)
 	return a
@@ -289,7 +291,7 @@ func (e *Engine) now() time.Time {
 }
 
 func excludedText(rule *Rule) string {
-	var parts []string
+	parts := slices.Concat(rule.ExcludeFiles, rule.ExcludeDirs)
 	for _, c := range rule.ExcludeClasses {
 		parts = append(parts, c+"*.class")
 	}
