@@ -197,11 +197,12 @@ A check (false-positive rule) describes the configuration a CVE needs. After eac
 
 Where it looks:
 
+- **Image config**: the entrypoint, cmd, shell, env, working directory and healthcheck the image runs with when the pod doesn't override them.
 - **Image filesystem**: every regular file. Archives and compressed files are recognised by their content, not their name, and searched inside, nested up to 5 levels: zip (jar, war, ear, zip …, including executable jars with a prepended launch script), tar, gzip, bzip2, xz and zstd. Some content is reported as a gap instead:
   - xz and zstd streams that need more than 64 MiB of decoder memory;
   - formats Heimdall can't search (7z, rar, lz4, lzip, `.Z`);
   - zip data appended to files that don't look like archives. Deleted files (whiteouts) are skipped. Only the vulnerable library's own classes are excluded; resources at the same path, such as an application's `org/postgresql/driverconfig.properties`, are searched. The result is cached per digest, because the content never changes.
-- **Pods running the image**: container command, args, env, and the ConfigMaps it reads through `env`, `envFrom` or volume mounts. Pod labels and annotations are searched when they are exposed through the Downward API. With `falsePositives.inspectSecrets` it also searches the Secrets it reads. Evidence names the key, never the value.
+- **Pods running the image**: container command, args, env, exec probes (liveness, readiness, startup), lifecycle hooks (postStart, preStop), and the ConfigMaps it reads through `env`, `envFrom` or volume mounts. Pod labels and annotations are searched when they are exposed through the Downward API. With `falsePositives.inspectSecrets` it also searches the Secrets it reads. Evidence names the key, never the value.
 
 It does not see values assembled at runtime (string building, reflection), configuration fetched from services it doesn't detect, or server-side settings.
 
@@ -236,9 +237,13 @@ Checks shipped:
 
 | Rule | CVE | Rules out |
 | --- | --- | --- |
-| `pgjdbc-CVE-2026-134842` | CVE-2026-134842, `org.postgresql:postgresql` < 42.7.15 (SQL injection) | `preferQueryMode=simple`: no `preferQueryMode` / `PREFER_QUERY_MODE` in the application's files, classes or pod config |
+| `pgjdbc-CVE-2026-134842` | CVE-2026-134842, `org.postgresql:postgresql` < 42.7.15 (SQL injection) | `preferQueryMode=simple`: no `preferQueryMode` / `PREFER_QUERY_MODE` in the application's files, classes, image config or pod config |
+| `busybox-wget-CVE-2026-124747` | CVE-2026-124747, busybox (`busybox`, `busybox-binsh`, `ssl_client`): heap overflow in wget's FTP resume | busybox wget runs at all: the word `wget` appears nowhere in the image (files, archives, image config) or the pods' config. Whole word, case-sensitive: `wgetch` (ncurses), `WGET` and Go format strings joined to the next string (`%wget records`) don't count; any other mention, including GNU wget or a comment, is Affected |
+| `busybox-httpd-CVE-2026-140044` | CVE-2026-140044, busybox: httpd serves its working directory without a configured document root | busybox httpd runs at all: the word `httpd` appears nowhere, other than in the mime.types paths Go and Python read (`/etc/httpd/conf/mime.types`, `/etc/httpd/mime.types`) |
 | `platform-CVE-2026-31789` | CVE-2026-31789, OpenSSL (`libcrypto3`, `libssl3`, `libssl3t64`, `openssl`): heap overflow on 32-bit platforms only | every node a pod runs on reports a 64-bit architecture, the image resolved for that node's platform (not the index) has a 64-bit config architecture, and every `libcrypto.so*`/`libssl.so*` in it is ELFCLASS64. Any 32-bit signal (an armhf image on an arm64 node) is Affected; an unresolved node, platform or library is Inconclusive |
 | `platform-CVE-2026-39836` | CVE-2026-39836, Go `stdlib` `net`: panic on a NUL byte on Windows only | every node and the image resolved for its platform are the same, non-Windows OS |
+
+The busybox checks skip busybox's own files, which name every applet without running one: the busybox binaries (`/bin/busybox` etc., exact paths) and `/usr/bin/ssl_client`, Alpine's applet list (`/etc/busybox-paths.d/`), the package databases and index caches (`/lib/apk/db/`, `/var/cache/apk/`, `/var/lib/dpkg/`, `/var/lib/apt/lists/`, rpm), and documentation (`/usr/share/doc`, `man`, `info`). They can't see commands typed into a shell in the container (`kubectl exec`), commands a program receives at runtime from users or jobs (CI runners, admin consoles), or applets started under another name. Validated on 14 images from highland with `go run ./hack/rulecheck IMAGE...`: the Flux controllers, Traefik, kured and k3s-upgrade images are clean in the image (kustomize-controller's `git` mentions `instaweb.httpd`). Toolbox and Python images (alpine/k8s, k8s-sidecar, clickhouse, grafana) stay Affected.
 
 Platform rules read each pod's Node (`nodes: get`, on demand) and need the image for the node's platform in the registry. The affected platforms are a reviewed table in `internal/evidence/platform.go`, each entry with its advisory link.
 
