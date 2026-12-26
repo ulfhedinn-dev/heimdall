@@ -136,8 +136,8 @@ func Read(ra io.ReaderAt, size int64, terms []string) (*Info, error) {
 // are not used by the loader and can be edited to hide linkage, so any
 // disagreement means the result cannot be trusted.
 func checkDynamicSections(f *elf.File, dp *elf.Prog) error {
-	bad := func(format string, a ...any) error {
-		return fmt.Errorf("%w: section headers disagree with PT_DYNAMIC: %s", ErrUnreadable, fmt.Sprintf(format, a...))
+	bad := func(msg string) error {
+		return fmt.Errorf("%w: section headers disagree with PT_DYNAMIC: %s", ErrUnreadable, msg)
 	}
 	dyn := f.SectionByType(elf.SHT_DYNAMIC)
 	if dyn == nil {
