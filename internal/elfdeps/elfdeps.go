@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 )
 
@@ -63,24 +64,39 @@ func Read(ra io.ReaderAt, size int64, terms []string) (*Info, error) {
 		return nil, fmt.Errorf("%w: no section table (packed?)", ErrUnreadable)
 	}
 	info := &Info{}
+	hasDynamic, hasInterp := false, false
 	for _, p := range f.Progs {
-		if p.Type == elf.PT_INTERP {
-			info.Executable = true
+		switch p.Type {
+		case elf.PT_INTERP:
+			hasInterp = true
+		case elf.PT_DYNAMIC:
+			hasDynamic = true
 		}
 	}
-	if f.Type == elf.ET_EXEC {
-		info.Executable = true
+	if hasDynamic != (f.Section(".dynamic") != nil) {
+		return nil, fmt.Errorf("%w: program headers and section headers disagree about the dynamic section", ErrUnreadable)
 	}
-	if f.Section(".dynamic") == nil {
-		info.Static = true
-	} else {
-		if libs, err := f.ImportedLibraries(); err != nil {
+	if hasDynamic {
+		libs, err := f.ImportedLibraries()
+		if err != nil {
 			return nil, fmt.Errorf("%w: needed libraries: %v", ErrUnreadable, err)
-		} else {
-			info.Needed = libs
 		}
+		info.Needed = libs
 		if so, err := f.DynString(elf.DT_SONAME); err == nil && len(so) > 0 {
 			info.Soname = so[0]
+		}
+	}
+	// Static: nothing is loaded by the dynamic linker (includes static-PIE).
+	info.Static = !hasInterp && len(info.Needed) == 0
+	// Executable: run directly by the kernel. A static-PIE is ET_DYN without
+	// an interpreter, so also accept DF_1_PIE and, conservatively, any
+	// ET_DYN with an entry point and no SONAME. Over-reporting is safe.
+	info.Executable = hasInterp || f.Type == elf.ET_EXEC
+	if f.Type == elf.ET_DYN && !info.Executable {
+		if fl, err := f.DynValue(elf.DT_FLAGS_1); err == nil && len(fl) > 0 && fl[0]&uint64(elf.DF_1_PIE) != 0 {
+			info.Executable = true
+		} else if f.Entry != 0 && info.Soname == "" {
+			info.Executable = true
 		}
 	}
 	syms, err := f.DynamicSymbols()
@@ -97,8 +113,9 @@ func Read(ra io.ReaderAt, size int64, terms []string) (*Info, error) {
 		}
 	}
 	sort.Strings(info.Imports)
+	terms = slices.DeleteFunc(slices.Clone(terms), func(t string) bool { return t == "" })
 	if len(terms) > 0 {
-		m, err := mentions(f, terms)
+		m, err := mentions(f, ra, size, terms)
 		if err != nil {
 			return nil, err
 		}
@@ -107,44 +124,79 @@ func Read(ra io.ReaderAt, size int64, terms []string) (*Info, error) {
 	return info, nil
 }
 
-// mentions searches PROGBITS sections (code, rodata, data, debug info) for
-// terms. String and symbol tables are skipped so that a DT_NEEDED entry or an
-// imported symbol is not reported as a runtime reference.
-func mentions(f *elf.File, terms []string) ([]string, error) {
+type span struct{ off, end uint64 }
+
+// mentions searches PROGBITS sections (code, rodata, data, debug info) and any
+// loaded file range that no section describes (so stripped or edited section
+// headers cannot hide data) for terms. String and symbol tables are skipped
+// so that a DT_NEEDED entry or an imported symbol is not reported as a
+// runtime reference. The budget counts bytes actually read, after
+// decompression.
+func mentions(f *elf.File, ra io.ReaderAt, size int64, terms []string) ([]string, error) {
 	found := map[string]bool{}
 	maxTerm := 0
 	for _, t := range terms {
 		maxTerm = max(maxTerm, len(t))
 	}
-	var scanned int64
+	budget := int64(MaxScanBytes)
 	buf := make([]byte, 1<<20)
-	for _, s := range f.Sections {
-		if s.Type != elf.SHT_PROGBITS {
-			continue
-		}
-		scanned += int64(s.Size)
-		if scanned > MaxScanBytes {
-			return nil, fmt.Errorf("%w: more than %d MiB of section data", ErrUnreadable, MaxScanBytes>>20)
-		}
-		r := s.Open() // transparently decompresses SHF_COMPRESSED sections
+	scan := func(r io.Reader, what string) error {
 		var tail []byte
 		for {
 			n, err := r.Read(buf)
 			if n > 0 {
-				chunk := append(tail, buf[:n]...)
+				budget -= int64(n)
+				if budget < 0 {
+					return fmt.Errorf("%w: more than %d MiB of data to search (%s)", ErrUnreadable, MaxScanBytes>>20, what)
+				}
+				chunk := make([]byte, 0, len(tail)+n)
+				chunk = append(chunk, tail...)
+				chunk = append(chunk, buf[:n]...)
 				for _, t := range terms {
 					if !found[t] && bytes.Contains(chunk, []byte(t)) {
 						found[t] = true
 					}
 				}
 				keep := min(maxTerm-1, len(chunk))
-				tail = append([]byte(nil), chunk[len(chunk)-keep:]...)
+				tail = append(tail[:0], chunk[len(chunk)-keep:]...)
 			}
 			if err == io.EOF {
-				break
+				return nil
 			}
 			if err != nil {
-				return nil, fmt.Errorf("%w: section %s: %v", ErrUnreadable, s.Name, err)
+				return fmt.Errorf("%w: %s: %v", ErrUnreadable, what, err)
+			}
+		}
+	}
+	var covered []span
+	for _, s := range f.Sections {
+		if s.Type == elf.SHT_NOBITS || s.Size == 0 {
+			continue
+		}
+		if s.Offset > uint64(size) || s.FileSize > uint64(size)-s.Offset {
+			return nil, fmt.Errorf("%w: section %s lies beyond the end of the file", ErrUnreadable, s.Name)
+		}
+		covered = append(covered, span{s.Offset, s.Offset + s.FileSize})
+		if s.Type != elf.SHT_PROGBITS {
+			continue
+		}
+		// Open decompresses SHF_COMPRESSED sections; the stream is capped
+		// by the remaining budget, not by the size the header claims.
+		if err := scan(io.LimitReader(s.Open(), budget+1), "section "+s.Name); err != nil {
+			return nil, err
+		}
+	}
+	// Loaded ranges outside every section.
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_LOAD || p.Filesz == 0 {
+			continue
+		}
+		if p.Off > uint64(size) || p.Filesz > uint64(size)-p.Off {
+			return nil, fmt.Errorf("%w: a loadable segment lies beyond the end of the file", ErrUnreadable)
+		}
+		for _, g := range subtract(span{p.Off, p.Off + p.Filesz}, covered) {
+			if err := scan(io.NewSectionReader(ra, int64(g.off), int64(g.end-g.off)), "unlisted loaded data"); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -154,4 +206,26 @@ func mentions(f *elf.File, terms []string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// subtract returns the parts of s not covered by any span in cover.
+func subtract(s span, cover []span) []span {
+	gaps := []span{s}
+	for _, c := range cover {
+		var next []span
+		for _, g := range gaps {
+			if c.end <= g.off || c.off >= g.end {
+				next = append(next, g)
+				continue
+			}
+			if c.off > g.off {
+				next = append(next, span{g.off, c.off})
+			}
+			if c.end < g.end {
+				next = append(next, span{c.end, g.end})
+			}
+		}
+		gaps = next
+	}
+	return gaps
 }
