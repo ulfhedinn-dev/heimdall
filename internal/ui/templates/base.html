@@ -1,15 +1,16 @@
 {{define "base"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{.Title}} - Heimdall</title><link rel="stylesheet" href="/static/app.css"></head>
-<body><header><a href="/">Overview</a><a href="/vulnerabilities">Open vulnerabilities</a><a href="/verdicts">Verdicts</a><a href="/overrides">Decisions</a></header>
+<body><header><a href="/">Overview</a><a href="/vulnerabilities">To fix</a><a href="/to-review">To review</a><a href="/review-log">Review log</a></header>
 <main><h1>{{.Title}}</h1>{{template "content" .}}</main></body></html>{{end}}
-{{define "rows"}}<table><thead><tr><th>Severity</th><th>Vulnerability</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>First seen</th><th>Image</th><th>Verdict</th></tr></thead><tbody>
+{{define "rows"}}<table><thead><tr><th>Severity</th><th>Vulnerability</th><th>Package</th><th>Image</th><th>Status: what to do</th><th>Check</th></tr></thead><tbody>
 {{range .}}<tr><td class="sev-{{.Severity}}">{{.Severity}}</td>
-<td>{{if .URL}}<a href="{{.URL}}" rel="noopener noreferrer">{{.VulnID}}</a>{{else}}{{.VulnID}}{{end}}{{with .Title}}<div class="note">{{.}}</div>{{end}}</td>
-<td>{{.Package}}</td><td>{{.Version}}</td><td>{{or .FixedIn "-"}}</td><td>{{ts .FirstSeen}}</td>
+<td>{{if .URL}}<a href="{{.URL}}" rel="noopener noreferrer">{{.VulnID}}</a>{{else}}{{.VulnID}}{{end}}{{with .Title}}<div class="note">{{.}}</div>{{end}}<div class="note">first seen {{ts .FirstSeen}}</div></td>
+<td>{{.Package}} {{.Version}}<div class="note">{{if .FixedIn}}fixed in {{.FixedIn}}{{else}}no fix yet{{end}}</div></td>
 <td><a href="/images/{{.Digest}}">{{.ImageRef}}</a><div class="note">{{.State}}{{with .SupersededBy}}, superseded by {{.}}{{end}}{{if .SLABreached}}, SLA breached{{end}}</div>{{range .Workloads}}<div class="note">{{.}}</div>{{end}}</td>
-<td><span class="v-{{.Verdict}}">{{.Verdict}}</span>{{with .Rule}}<div class="note">{{.}}</div>{{end}}
+<td><span class="s-{{.Status}}">{{.StatusLabel}}</span><div class="note">{{.NextStep}}</div>
+{{$r := .}}{{with .Offers}}<div class="acts">{{range .}}<a class="btn" href="{{$r.OverrideURL .}}">{{.Label}}</a>{{end}}</div>{{end}}</td>
+<td>{{with .CheckLabel}}<span class="{{$r.CheckClass}}">{{.}}</span>{{else}}<span class="note">no check</span>{{end}}{{with .CheckName}}<div class="note">check {{.}}</div>{{end}}
 {{if .Justif}}<div class="note">{{.Justif}}</div>{{end}}
-{{if .Evidence}}<ul class="ev">{{range .Evidence}}<li>{{.}}</li>{{end}}</ul>{{end}}
-{{$r := .}}{{range .Offers}}<div><a href="{{$r.OverrideURL .}}">{{.}}</a></div>{{end}}</td></tr>
-{{else}}<tr><td colspan="8">No findings.</td></tr>{{end}}</tbody></table>{{end}}
+{{if .Evidence}}<details><summary>Evidence ({{len .Evidence}})</summary><ul class="ev">{{range .Evidence}}<li>{{.}}</li>{{end}}</ul></details>{{end}}</td></tr>
+{{else}}<tr><td colspan="6">No findings.</td></tr>{{end}}</tbody></table>{{end}}

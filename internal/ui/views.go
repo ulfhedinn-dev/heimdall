@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"net/url"
 	"slices"
 	"sort"
@@ -10,14 +11,30 @@ import (
 	heimdallv1alpha1 "github.com/ulfhedinn-dev/heimdall/api/v1alpha1"
 )
 
-// Verdict classes shown in the UI.
+// Internal classes of a finding's assessment. People never read these words:
+// they see a Status (what to do) and a Check result (what Heimdall's
+// automatic test found). See docs/terminology.md.
 const (
-	VerdictNone      = "none"      // no rule covers the finding
-	VerdictAffected  = "affected"  // a rule ran and could not rule it out
-	VerdictUnknown   = "unknown"   // part of the evidence could not be inspected
-	VerdictSuggested = "suggested" // NotAffected suggested, still open
-	VerdictRetired   = "retired"   // NotAffected applied, finding retired
+	VerdictNone      = "none"      // no check covers the finding
+	VerdictAffected  = "affected"  // a check ran and could not rule it out
+	VerdictUnknown   = "unknown"   // check inconclusive: part of the evidence could not be inspected
+	VerdictSuggested = "suggested" // check says not affected; waits for a review
+	VerdictRetired   = "retired"   // not affected and applied: dismissed
 )
+
+// Statuses: every finding has exactly one, and it says what to do.
+const (
+	StatusToFix     = "to-fix"    // upgrade, or wait for a fix
+	StatusToReview  = "to-review" // the check says not affected: confirm or keep open
+	StatusDismissed = "dismissed" // not affected; left out of alerts and counts
+)
+
+// statusLabels are the words shown for each status.
+var statusLabels = map[string]string{StatusToFix: "To fix", StatusToReview: "To review", StatusDismissed: "Dismissed"}
+
+// reviewRule is the Assessment.Rule the operator records when a person's
+// review decided the result (the controller's overrideRule).
+const reviewRule = "operator-override"
 
 const noGroup = "(none)"
 
@@ -43,6 +60,7 @@ type Row struct {
 	Target      string
 	FirstSeen   *time.Time
 	Verdict     string
+	Check       heimdallv1alpha1.AssessmentStatus // empty when no check covers the finding
 	Rule        string
 	Justif      string
 	Evidence    []string
@@ -52,6 +70,79 @@ type Row struct {
 
 // Fixable reports whether a fixed version is known.
 func (r Row) Fixable() bool { return r.FixedIn != "" }
+
+// Status is what to do about the finding: StatusToFix, StatusToReview or
+// StatusDismissed.
+func (r Row) Status() string { return statusOf(r.Verdict) }
+
+func statusOf(verdict string) string {
+	switch verdict {
+	case VerdictRetired:
+		return StatusDismissed
+	case VerdictSuggested:
+		return StatusToReview
+	}
+	return StatusToFix
+}
+
+// StatusLabel is the status as people read it.
+func (r Row) StatusLabel() string { return statusLabels[r.Status()] }
+
+// NextStep says, in a few words, what to do now.
+func (r Row) NextStep() string {
+	switch r.Status() {
+	case StatusDismissed:
+		if r.Reviewed() {
+			return "Dismissed by a review. Nothing to do."
+		}
+		return "Dismissed by the check. Nothing to do."
+	case StatusToReview:
+		return "The check says not affected. Confirm it, or keep the finding open."
+	}
+	if r.Fixable() {
+		return "Upgrade " + r.Package + " to " + r.FixedIn + "."
+	}
+	return "No fix yet. Watch for one, or dismiss it if it does not apply."
+}
+
+// Reviewed reports whether a person's review, not the check, decided the
+// finding's current result.
+func (r Row) Reviewed() bool { return r.Rule == reviewRule }
+
+// CheckLabel is the check result as people read it, or "" without a check.
+// A finding a review decided shows the review instead.
+func (r Row) CheckLabel() string {
+	switch {
+	case r.Check == "":
+		return ""
+	case r.Reviewed() && r.Check == heimdallv1alpha1.AssessmentNotAffected:
+		return "Dismissed by review"
+	case r.Reviewed():
+		return "Kept open by review"
+	}
+	return r.Check.Label()
+}
+
+// CheckClass is the CSS class for the check result.
+func (r Row) CheckClass() string {
+	switch r.Check {
+	case heimdallv1alpha1.AssessmentNotAffected:
+		return "c-not-affected"
+	case heimdallv1alpha1.AssessmentUnknown:
+		return "c-inconclusive"
+	case heimdallv1alpha1.AssessmentAffected:
+		return "c-affected"
+	}
+	return ""
+}
+
+// CheckName is the check (rule) that produced the result, "" for a review.
+func (r Row) CheckName() string {
+	if r.Reviewed() {
+		return ""
+	}
+	return r.Rule
+}
 
 // ImageView is an inventory record with its (latest, non-superseded) report.
 type ImageView struct {
@@ -263,7 +354,7 @@ func (v ImageView) Rows() []Row {
 			r.FirstSeen = &t
 		}
 		if a := f.Assessment; a != nil {
-			r.Rule, r.Justif, r.Evidence = a.Rule, a.Justification, a.Evidence
+			r.Check, r.Rule, r.Justif, r.Evidence = a.Status, a.Rule, a.Justification, a.Evidence
 		}
 		rows = append(rows, r)
 	}
@@ -303,19 +394,21 @@ type Filter struct {
 	Fixable  string // "yes", "no", or ""
 	SLA      string // "breached", or ""
 	State    string // Active, Idle, Stale, or ""
-	Verdict  string // verdict class, or ""
+	Verdict  string // internal assessment class, or "" (kept for old links)
+	Status   string // StatusToFix, StatusToReview, StatusDismissed, or ""
 }
 
 // ParseFilter validates query values against fixed vocabularies.
 func ParseFilter(q url.Values) (Filter, bool) {
 	f := Filter{
 		Severity: strings.ToUpper(q.Get("severity")), Fixable: q.Get("fixable"),
-		SLA: q.Get("sla"), State: q.Get("state"), Verdict: q.Get("verdict"),
+		SLA: q.Get("sla"), State: q.Get("state"), Verdict: q.Get("verdict"), Status: q.Get("status"),
 	}
 	ok := (f.Severity == "" || sevRank[heimdallv1alpha1.Severity(f.Severity)] > 0) &&
 		oneOf(f.Fixable, "", "yes", "no") && oneOf(f.SLA, "", "breached") &&
 		oneOf(f.State, "", "Active", "Idle", "Stale") &&
-		(f.Verdict == "" || verdictRank[f.Verdict] > 0 || f.Verdict == VerdictRetired)
+		(f.Verdict == "" || verdictRank[f.Verdict] > 0 || f.Verdict == VerdictRetired) &&
+		(f.Status == "" || statusLabels[f.Status] != "")
 	return f, ok
 }
 
@@ -327,19 +420,30 @@ func (f Filter) Match(r Row) bool {
 		(f.Fixable == "" || (f.Fixable == "yes") == r.Fixable()) &&
 		(f.SLA == "" || r.SLABreached) &&
 		(f.State == "" || r.State == f.State) &&
-		(f.Verdict == "" || r.Verdict == f.Verdict)
+		(f.Verdict == "" || r.Verdict == f.Verdict) &&
+		(f.Status == "" || r.Status() == f.Status)
 }
 
 // Group is a titled run of rows.
 type Group struct {
 	Key  string
 	Rows []Row
+	// Note is a second line under the title (e.g. what a fix resolves).
+	Note string
 }
 
-// GroupRows groups by "image", "workload", "namespace", or "" (one group).
-// A row for an image that runs in several namespaces/workloads appears in
-// each of those groups.
+// GroupRows groups by "fix", "image", "workload", "namespace", or "" (one
+// group). A row for an image that runs in several namespaces/workloads
+// appears in each of those groups.
 func GroupRows(rows []Row, by string) []Group {
+	if by == "fix" {
+		plan := FixPlan(rows)
+		groups := make([]Group, 0, len(plan))
+		for _, p := range plan {
+			groups = append(groups, Group{Key: p.Action, Rows: p.Rows, Note: p.Summary()})
+		}
+		return groups
+	}
 	idx := map[string]int{}
 	var groups []Group
 	add := func(key string, r Row) {
@@ -367,6 +471,77 @@ func GroupRows(rows []Row, by string) []Group {
 		sort.SliceStable(groups, func(i, j int) bool { return groups[i].Key < groups[j].Key })
 	}
 	return groups
+}
+
+// Fix is one action that resolves findings: upgrading a package from one
+// version to its fixed version, or, without a fix, a package version that
+// has none yet.
+type Fix struct {
+	Action   string // "Upgrade openssl 3.0.13 → 3.0.15" or "No fix yet: busybox 1.37.0-r31"
+	Package  string
+	Version  string
+	FixedIn  string
+	Rows     []Row
+	Severity string // the most severe finding
+	CVEs     int    // distinct vulnerability IDs
+	Images   int    // distinct image digests
+	sevRank  int
+}
+
+// Summary says what the fix resolves.
+func (f Fix) Summary() string {
+	return fmt.Sprintf("%s · %s on %s", f.Severity, plural(f.CVEs, "vulnerability", "vulnerabilities"), plural(f.Images, "image", "images"))
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+// FixPlan groups rows by the upgrade that fixes them. Upgrades come first,
+// the most severe and the ones fixing the most vulnerabilities first; then
+// the findings without a fix, ordered the same way.
+func FixPlan(rows []Row) []Fix {
+	idx := map[string]int{}
+	var plan []Fix
+	for _, r := range rows {
+		action := "No fix yet: " + r.Package + " " + r.Version
+		if r.Fixable() {
+			action = "Upgrade " + r.Package + " " + r.Version + " → " + r.FixedIn
+		}
+		i, ok := idx[action]
+		if !ok {
+			i = len(plan)
+			idx[action] = i
+			plan = append(plan, Fix{Action: action, Package: r.Package, Version: r.Version, FixedIn: r.FixedIn})
+		}
+		plan[i].Rows = append(plan[i].Rows, r)
+		if r.sevRank > plan[i].sevRank {
+			plan[i].sevRank, plan[i].Severity = r.sevRank, r.Severity
+		}
+	}
+	for i := range plan {
+		cves, images := map[string]bool{}, map[string]bool{}
+		for _, r := range plan[i].Rows {
+			cves[r.VulnID], images[r.Digest] = true, true
+		}
+		plan[i].CVEs, plan[i].Images = len(cves), len(images)
+	}
+	sort.SliceStable(plan, func(i, j int) bool {
+		a, b := plan[i], plan[j]
+		switch {
+		case (a.FixedIn != "") != (b.FixedIn != ""):
+			return a.FixedIn != ""
+		case a.sevRank != b.sevRank:
+			return a.sevRank > b.sevRank
+		case a.CVEs != b.CVEs:
+			return a.CVEs > b.CVEs
+		}
+		return a.Action < b.Action
+	})
+	return plan
 }
 
 func keysOrNone(keys []string, f func(string)) {

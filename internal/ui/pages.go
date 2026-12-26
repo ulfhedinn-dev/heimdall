@@ -5,8 +5,8 @@ import (
 	"html/template"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"regexp"
-	"slices"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,7 +50,7 @@ var funcs = template.FuncMap{
 
 var pages = func() map[string]*template.Template {
 	m := map[string]*template.Template{}
-	for _, p := range []string{"overview", "vulns", "verdicts", "image", "override", "overrides"} {
+	for _, p := range []string{"overview", "vulns", "review", "image", "override", "reviewlog"} {
 		m[p] = template.Must(template.New(p).Funcs(funcs).ParseFS(templateFS, "templates/base.html", "templates/"+p+".html"))
 	}
 	return m
@@ -113,11 +113,11 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	// counted in the summary, but are not what runs now.
 	includeIdle := r.URL.Query().Get("idle") == "1"
 	type img struct {
-		Digest, Ref, State, Scan                 string
-		Crit, High, Med, Low, Retired, Suggested int
-		SLA                                      bool
-		Owners                                   []string
-		SupersededBy                             string
+		Digest, Ref, State, Scan                  string
+		Crit, High, Med, Low, Dismissed, ToReview int
+		SLA                                       bool
+		Owners                                    []string
+		SupersededBy                              string
 	}
 	hidden := 0
 	var imgs []img
@@ -140,16 +140,49 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 			st.CriticalCount, st.HighCount, st.MediumCount, st.LowCount, st.NotAffectedCount, st.SuggestedNotAffectedCount,
 			st.Exposure != nil && st.Exposure.SLABreached, v.Workloads, v.SupersededBy})
 	}
+	// The next actions: what to review, and the upgrades that fix the most.
+	toFix := m.openRows(Filter{Status: StatusToFix})
+	plan := FixPlan(toFix)
+	upgrades := 0
+	for _, f := range plan {
+		if f.FixedIn != "" {
+			upgrades++
+		}
+	}
+	top := plan[:min(len(plan), topFixes)]
+	breached := m.openRows(Filter{Status: StatusToFix, SLA: "breached"})
 	render(w, "overview", map[string]any{"Title": "Overview", "Sum": Summarize(now, invs, reps), "Images": imgs,
-		"IncludeIdle": includeIdle, "Hidden": hidden})
+		"IncludeIdle": includeIdle, "Hidden": hidden,
+		"ToReview": len(m.openRows(Filter{Status: StatusToReview})), "ToFix": len(toFix), "Breached": len(breached),
+		"TopFixes": top, "Upgrades": upgrades, "MoreFixes": len(plan) - len(top)})
 }
 
+// topFixes is how many upgrades the overview lists.
+const topFixes = 10
+
 func (s *Server) vulns(w http.ResponseWriter, r *http.Request) {
-	f, valid := ParseFilter(r.URL.Query())
-	group := r.URL.Query().Get("group")
-	if !valid || !oneOf(group, "", "image", "workload", "namespace") {
+	q := r.URL.Query()
+	// The page lists what is To fix unless asked for another status ("open"
+	// is To fix and To review). Old links filtering by verdict keep working.
+	status := q.Get("status")
+	switch {
+	case status == "open":
+		q.Del("status")
+	case status == "" && q.Get("verdict") == "":
+		status = StatusToFix
+		q.Set("status", status)
+	}
+	f, valid := ParseFilter(q)
+	group := q.Get("group")
+	if _, set := q["group"]; !set {
+		group = "fix"
+	}
+	if !valid || !oneOf(group, "", "none", "fix", "image", "workload", "namespace") || f.Status == StatusDismissed {
 		http.Error(w, "invalid filter", http.StatusBadRequest)
 		return
+	}
+	if group == "none" {
+		group = ""
 	}
 	m, _, ok := s.model(w, r)
 	if !ok {
@@ -160,19 +193,53 @@ func (s *Server) vulns(w http.ResponseWriter, r *http.Request) {
 	if total > rowLimit {
 		rows = rows[:rowLimit]
 	}
+	title := "To fix"
+	switch {
+	case status == "open":
+		title = "Open findings"
+	case f.Status == StatusToReview:
+		title = "To review"
+	case f.Verdict != "":
+		title = "Open findings"
+	}
+	if status == "" {
+		status = "open"
+	}
+	shownGroup := group
+	if shownGroup == "" {
+		shownGroup = "none"
+	}
 	render(w, "vulns", map[string]any{
-		"Title": "Open vulnerabilities", "F": f, "Group": group, "Groups": GroupRows(rows, group),
+		"Title": title, "F": f, "Status": status, "Group": shownGroup, "Groups": GroupRows(rows, group),
 		"Total": total, "Workloads": WorkloadCount(rows), "Truncated": total > rowLimit, "Limit": rowLimit,
 		"Opt": map[string][]string{
 			"Severity": {"", "CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}, "Fixable": {"", "yes", "no"},
-			"SLA": {"", "breached"}, "State": {"", "Active", "Idle", "Stale"}, "Group": {"", "image", "workload", "namespace"},
+			"SLA": {"", "breached"}, "State": {"", "Active", "Idle", "Stale"}, "Group": {"fix", "image", "workload", "namespace", "none"},
 		},
+		"StatusOpt": []option{{StatusToFix, "To fix"}, {StatusToReview, "To review"}, {"open", "To fix and to review"}},
 	})
 }
 
-func (s *Server) verdicts(w http.ResponseWriter, r *http.Request) {
-	kind := r.URL.Query().Get("kind")
-	if !oneOf(kind, "", VerdictRetired, VerdictSuggested, VerdictUnknown) {
+// option is a select option with a value and a label.
+type option struct{ Value, Label string }
+
+// Tabs of the To review page. The page shows the findings a person should
+// look at: what the check says is not affected (to confirm), what the check
+// could not decide (inconclusive; still To fix), and what was dismissed.
+const (
+	tabToReview     = ""
+	tabInconclusive = "inconclusive"
+	tabDismissed    = "dismissed"
+)
+
+var tabVerdict = map[string]string{tabToReview: VerdictSuggested, tabInconclusive: VerdictUnknown, tabDismissed: VerdictRetired}
+
+// oldKinds maps the old /verdicts?kind= values to tabs.
+var oldKinds = map[string]string{VerdictSuggested: tabToReview, VerdictUnknown: tabInconclusive, VerdictRetired: tabDismissed}
+
+func (s *Server) review(w http.ResponseWriter, r *http.Request) {
+	tab := r.URL.Query().Get("tab")
+	if _, ok := tabVerdict[tab]; !ok {
 		http.Error(w, "invalid filter", http.StatusBadRequest)
 		return
 	}
@@ -187,29 +254,63 @@ func (s *Server) verdicts(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, row := range v.Rows() {
-			if row.Verdict == VerdictRetired || row.Verdict == VerdictSuggested || row.Verdict == VerdictUnknown {
-				n[row.Verdict]++
-				if kind == "" || kind == row.Verdict {
-					all = append(all, row)
-				}
+			n[row.Verdict]++
+			if row.Verdict == tabVerdict[tab] {
+				all = append(all, row)
 			}
 		}
 	}
-	// Unknown first (needs attention), then suggested, then retired.
-	slices.SortStableFunc(all, func(a, b Row) int { return b.verdictRank - a.verdictRank })
 	total := len(all)
 	if total > rowLimit {
 		all = all[:rowLimit]
 	}
-	type tab struct {
-		Kind, Label string
-		N           int
+	type tabView struct {
+		Tab, Label, Help string
+		N                int
+		Current          bool
 	}
-	render(w, "verdicts", map[string]any{
-		"Title": "Verdicts", "Rows": all, "Total": total, "Truncated": total > rowLimit, "Limit": rowLimit,
-		"Tabs": []tab{{"", "All", n[VerdictRetired] + n[VerdictSuggested] + n[VerdictUnknown]},
-			{VerdictUnknown, "Unknown", n[VerdictUnknown]}, {VerdictSuggested, "Suggested", n[VerdictSuggested]}, {VerdictRetired, "Retired", n[VerdictRetired]}},
+	tabs := []tabView{
+		{tabToReview, "To review", "The check says not affected. Confirm to dismiss the finding, or keep it open.", n[VerdictSuggested], false},
+		{tabInconclusive, "Inconclusive", "The check could not decide; these stay To fix. The evidence says what blocked it. Dismiss one yourself only if you know it does not apply.", n[VerdictUnknown], false},
+		{tabDismissed, "Dismissed", "Not affected: left out of alerts and counts. Keep one open again if the evidence is wrong.", n[VerdictRetired], false},
+	}
+	var help string
+	for i := range tabs {
+		if tabs[i].Tab == tab {
+			tabs[i].Current, help = true, tabs[i].Help
+		}
+	}
+	render(w, "review", map[string]any{
+		"Title": "To review", "Rows": all, "Total": total, "Truncated": total > rowLimit, "Limit": rowLimit,
+		"Tabs": tabs, "Help": help,
 	})
+}
+
+// redirect sends old page URLs to their new names, keeping the query.
+func redirect(to string, mapQuery func(q url.Values)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if mapQuery != nil {
+			mapQuery(q)
+		}
+		target := to
+		if len(q) > 0 {
+			target += "?" + q.Encode()
+		}
+		http.Redirect(w, r, target, http.StatusMovedPermanently)
+	}
+}
+
+// oldVerdictsQuery maps /verdicts?kind= to /to-review?tab=. The old "All"
+// view (no kind) becomes the To review tab.
+func oldVerdictsQuery(q url.Values) {
+	kind := q.Get("kind")
+	q.Del("kind")
+	if tab, ok := oldKinds[kind]; ok && tab != "" {
+		q.Set("tab", tab)
+	} else if !ok && kind != "" {
+		q.Set("tab", kind) // invalid: the new page rejects it
+	}
 }
 
 func (s *Server) image(w http.ResponseWriter, r *http.Request) {

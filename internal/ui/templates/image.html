@@ -3,7 +3,7 @@
 <tr><th>Image</th><td>{{.Inv.Spec.ImageRef}}</td></tr><tr><th>Digest</th><td><code>{{.Inv.Spec.ImageDigest}}</code></td></tr>
 <tr><th>State</th><td>{{.Inv.Status.State}}{{with .SupersededBy}} (superseded by {{.}}){{end}}</td></tr><tr><th>Last scan</th><td>{{.Inv.Status.ScanResult}} {{ts .Inv.Status.LastScannedAt}}</td></tr>
 {{with .Inv.Status.LastError}}<tr><th>Last error</th><td>{{.}}</td></tr>{{end}}
-<tr><th>Counts</th><td>critical {{.Inv.Status.CriticalCount}}, high {{.Inv.Status.HighCount}}, medium {{.Inv.Status.MediumCount}}, low {{.Inv.Status.LowCount}}; retired {{.Inv.Status.NotAffectedCount}}, suggested {{.Inv.Status.SuggestedNotAffectedCount}}</td></tr>
+<tr><th>Counts</th><td>critical {{.Inv.Status.CriticalCount}}, high {{.Inv.Status.HighCount}}, medium {{.Inv.Status.MediumCount}}, low {{.Inv.Status.LowCount}}; to review {{.Inv.Status.SuggestedNotAffectedCount}}; dismissed {{.Inv.Status.NotAffectedCount}}</td></tr>
 <tr><th>SLA</th><td>{{if .SLABreached}}breached{{else}}ok{{end}}</td></tr>
 <tr><th>Namespaces</th><td>{{range .Namespaces}}{{.}} {{end}}</td></tr><tr><th>Owners</th><td>{{range .Owners}}{{.Key}} <span class="note">first {{ts .FirstSeen}}, last {{ts .LastSeen}}{{if .Inferred}}, inferred from name{{end}}</span><br>{{else}}<span class="note">unattributed: no owner recorded</span>{{end}}</td></tr>
 <tr><th>Pods</th><td>{{len .Inv.Spec.Pods}}</td></tr>

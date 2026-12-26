@@ -29,9 +29,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/summary", s.summary)
 	mux.HandleFunc("GET /{$}", s.overview)
 	mux.HandleFunc("GET /vulnerabilities", s.vulns)
-	mux.HandleFunc("GET /verdicts", s.verdicts)
+	mux.HandleFunc("GET /to-review", s.review)
 	mux.HandleFunc("GET /images/{digest}", s.image)
-	mux.HandleFunc("GET /overrides", s.overrides)
+	mux.HandleFunc("GET /review-log", s.reviewLog)
+	// Old page names, linked from earlier Slack messages and bookmarks.
+	mux.HandleFunc("GET /verdicts", redirect("/to-review", oldVerdictsQuery))
+	mux.HandleFunc("GET /overrides", redirect("/review-log", nil))
 	if s.Actions != nil {
 		mux.HandleFunc("GET /override", s.formPage)
 		mux.HandleFunc("POST /override", s.submit)

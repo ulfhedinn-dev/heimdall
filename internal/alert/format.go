@@ -239,10 +239,10 @@ func describeGroup(g *group, f format) string {
 		if fd.Assessment != nil && fd.Assessment.Rule != "" {
 			rule = " (" + esc(fd.Assessment.Rule) + ")"
 		}
-		fmt.Fprintf(&b, "\n_%s likely not affected_%s", esc(fd.VulnID), rule)
+		fmt.Fprintf(&b, "\n_%s to review: the check says not affected_%s", esc(fd.VulnID), rule)
 	}
 	if extra := suggested - maxCVEsPerGroup; extra > 0 {
-		fmt.Fprintf(&b, "\n_+%d more likely not affected_", extra)
+		fmt.Fprintf(&b, "\n_+%d more to review_", extra)
 	}
 	return b.String()
 }

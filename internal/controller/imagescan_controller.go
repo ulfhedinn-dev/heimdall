@@ -359,7 +359,7 @@ func (r *ImageScanReconciler) upsertReport(ctx context.Context, inv *heimdallv1a
 				}
 				firstSeen[k] = f.FirstSeen.Time
 			}
-			// Retired and "likely not affected" findings were not announced:
+			// Dismissed and to-review findings were not announced:
 			// if they become actionable they are announced as new.
 			if !apiFindingRetired(f) && !apiFindingSuggested(f) {
 				announced[k] = f.FirstSeen

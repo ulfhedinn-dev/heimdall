@@ -229,7 +229,7 @@ func TestBuildBatchPayloadNamesWorkloadsAndCapsImages(t *testing.T) {
 	if !strings.Contains(msg, "and 2 more images") {
 		t.Errorf("image cap: %q", msg)
 	}
-	if !strings.Contains(msg, "<https://heimdall.example.com/vulnerabilities|Open vulnerabilities in Heimdall>") {
+	if !strings.Contains(msg, "<https://heimdall.example.com/vulnerabilities|To fix in Heimdall>") {
 		t.Errorf("UI link: %q", msg)
 	}
 	// A CVE in several images is listed once.
@@ -244,7 +244,7 @@ func TestBuildBatchPayloadNamesWorkloadsAndCapsImages(t *testing.T) {
 		{report: reportFor("x:1", "sha256:x", sug), findings: []scanner.Finding{sug}},
 		{report: reportFor("y:1", "sha256:y", opensslCrit), findings: []scanner.Finding{opensslCrit}},
 	}
-	if strings.Contains(messageText(buildBatchPayload(mixed, format{})), "likely not affected") {
+	if strings.Contains(messageText(buildBatchPayload(mixed, format{})), "to review") {
 		t.Error("suggestion shown although one image is affected")
 	}
 }

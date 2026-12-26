@@ -67,7 +67,7 @@ func buildBatchPayload(items []batchItem, f format) slackPayload {
 		ctx = append(ctx, more)
 	}
 	if vulnsURL != "" {
-		ctx = append(ctx, link(vulnsURL, "Open vulnerabilities in Heimdall"))
+		ctx = append(ctx, link(vulnsURL, "To fix in Heimdall"))
 	}
 	if len(ctx) > 0 {
 		blocks = append(blocks, contextBlock(strings.Join(ctx, " · ")))
@@ -129,7 +129,7 @@ func groupBatch(items []batchItem, f format) ([]*group, []scanner.Finding) {
 		for _, c := range cves[g] {
 			fd := c.finding
 			if !c.suggested {
-				fd.Assessment = nil // not likely-not-affected everywhere: don't mark it
+				fd.Assessment = nil // not to review on every image: don't mark it
 			}
 			g.findings = append(g.findings, fd)
 		}

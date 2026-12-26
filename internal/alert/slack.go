@@ -30,7 +30,7 @@ type Alerter interface {
 // Forgetter is implemented by alerters that also deduplicate findings
 // themselves. Forget drops what they remember about a finding, so that it is
 // announced again if it becomes actionable later (for example after a
-// not-affected verdict is withdrawn).
+// not-affected check result is withdrawn or a review keeps it open).
 type Forgetter interface {
 	Forget(digest, vulnID, pkg string)
 }

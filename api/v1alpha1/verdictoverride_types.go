@@ -18,6 +18,21 @@ const (
 	OverrideNotAffected OverrideDecision = "NotAffected"
 )
 
+// Label is the word people read for the decision (UI, Slack, logs). The
+// stored values stay Accept/Reject/NotAffected for compatibility; see
+// docs/terminology.md.
+func (d OverrideDecision) Label() string {
+	switch d {
+	case OverrideAccept:
+		return "Confirm"
+	case OverrideReject:
+		return "Keep open"
+	case OverrideNotAffected:
+		return "Dismiss"
+	}
+	return string(d)
+}
+
 // VerdictOverrideSpec is an operator's decision about one finding.
 type VerdictOverrideSpec struct {
 	// ImageDigest is the sha256 digest the decision applies to.

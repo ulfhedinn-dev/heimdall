@@ -11,12 +11,12 @@ import (
 	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
 )
 
-// overrideRule is the Assessment.Rule recorded when an operator decision
-// decided the verdict.
+// overrideRule is the Assessment.Rule recorded when a person's review
+// (a VerdictOverride) decided the result. The UI keys on this value.
 const overrideRule = "operator-override"
 
-// applyOverrides lets unexpired operator decisions for the report's digest
-// replace the rule-based verdict of the matching findings. A decision that
+// applyOverrides lets unexpired reviews (VerdictOverrides) for the report's
+// digest replace the check result of the matching findings. A decision that
 // matches nothing is ignored.
 func applyOverrides(findings []scanner.Finding, digest string, overrides []heimdallv1alpha1.VerdictOverride, now time.Time) {
 	for i := range findings {
@@ -53,7 +53,7 @@ func moreSpecific(a, b *heimdallv1alpha1.VerdictOverride) bool {
 }
 
 func applyOverride(f *scanner.Finding, o *heimdallv1alpha1.VerdictOverrideSpec, now time.Time) {
-	evidence := fmt.Sprintf("operator decision %s by %s: %s", o.Decision, o.Actor, o.Reason)
+	evidence := fmt.Sprintf("review %s by %s: %s", o.Decision.Label(), o.Actor, o.Reason)
 	switch o.Decision {
 	case heimdallv1alpha1.OverrideAccept:
 		// Only a suggested NotAffected verdict can be accepted; accepting
@@ -66,7 +66,7 @@ func applyOverride(f *scanner.Finding, o *heimdallv1alpha1.VerdictOverrideSpec, 
 	case heimdallv1alpha1.OverrideReject:
 		a := &scanner.Assessment{Status: scanner.AssessmentAffected, Rule: overrideRule, AssessedAt: now}
 		if f.Assessment != nil {
-			a.Evidence = append(a.Evidence, "rule verdict rejected: "+f.Assessment.Rule+" said "+string(f.Assessment.Status))
+			a.Evidence = append(a.Evidence, "check overruled: "+f.Assessment.Rule+" said "+heimdallv1alpha1.AssessmentStatus(f.Assessment.Status).Label())
 		}
 		a.Evidence = append(a.Evidence, evidence)
 		f.Assessment = a
@@ -82,7 +82,7 @@ func applyOverride(f *scanner.Finding, o *heimdallv1alpha1.VerdictOverrideSpec, 
 	}
 }
 
-// listOverrides returns all operator decisions. A failure to read
+// listOverrides returns all reviews. A failure to read
 // them is logged and treated as none, so a missing CRD never blocks scanning.
 func (r *ImageScanReconciler) listOverrides(ctx context.Context) []heimdallv1alpha1.VerdictOverride {
 	var list heimdallv1alpha1.VerdictOverrideList

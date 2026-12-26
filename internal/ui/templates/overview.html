@@ -1,14 +1,25 @@
 {{define "content"}}
+<h2>What to do now</h2>
 <div class="cards">
-<div class="card"><b>{{.Sum.Eliminated.Retired}}</b>eliminated (retired)</div>
-<div class="card"><b>{{.Sum.LeftToAct.Total}}</b>left to act on</div>
+<a class="card act" href="/to-review"><b>{{.ToReview}}</b>to review<span class="note">the check says not affected: confirm or keep open</span></a>
+<a class="card act" href="/vulnerabilities"><b>{{.ToFix}}</b>to fix<span class="note">{{.Upgrades}} upgrade(s) available</span></a>
+<a class="card act" href="/vulnerabilities?sla=breached"><b>{{.Breached}}</b>to fix on images past their SLA</a>
+<a class="card" href="/to-review?tab=dismissed"><b>{{.Sum.Eliminated.Retired}}</b>dismissed<span class="note">not affected: left out of alerts and counts</span></a>
+</div>
+{{if .TopFixes}}<h2>Top fixes</h2>
+<table><thead><tr><th>Action</th><th>Most severe</th><th>Fixes</th><th>Images</th></tr></thead><tbody>
+{{range .TopFixes}}<tr><td>{{.Action}}</td><td class="sev-{{.Severity}}">{{.Severity}}</td><td>{{.CVEs}}</td><td>{{.Images}}</td></tr>{{end}}
+</tbody></table>
+<p class="note">{{if .MoreFixes}}{{.MoreFixes}} more on <a href="/vulnerabilities">To fix</a>. {{end}}Each row is one package upgrade (or, without a fix, one package version) and the open findings it resolves.</p>{{end}}
+<h2>Open, by severity</h2>
+<div class="cards">
+<div class="card"><b>{{.Sum.LeftToAct.Total}}</b>open (to fix and to review)</div>
 <div class="card"><b>{{.Sum.LeftToAct.Critical}}</b>critical</div><div class="card"><b>{{.Sum.LeftToAct.High}}</b>high</div>
 <div class="card"><b>{{.Sum.LeftToAct.Medium}}</b>medium</div><div class="card"><b>{{.Sum.LeftToAct.Low}}</b>low</div>
-<div class="card"><b>{{.Sum.LeftToAct.Unknown}}</b>unknown severity</div>
-<div class="card"><b>{{.Sum.LeftToAct.Suggested}}</b>suggested not-affected (still open)</div></div>
+<div class="card"><b>{{.Sum.LeftToAct.Unknown}}</b>severity not rated</div></div>
 <p class="note">{{.Sum.Images.Counted}} images counted ({{.Sum.Images.Active}} active, {{.Sum.Images.Idle}} idle, {{.Sum.Images.Stale}} stale); {{.Sum.Images.Excluded}} excluded (historical or not yet scanned).</p>
 <h2>Images</h2>
 <p class="note">{{if .IncludeIdle}}Showing all counted images, including idle ones within the grace window. <a href="/">Show active only</a>{{else}}Showing active images only{{if .Hidden}} ({{.Hidden}} idle or stale hidden){{end}}. <a href="/?idle=1">Include idle / within grace window</a>{{end}}</p>
-<table><thead><tr><th>Image</th><th>Owner</th><th>State</th><th>Scan</th><th>Crit</th><th>High</th><th>Med</th><th>Low</th><th>Retired</th><th>Suggested</th><th>SLA</th></tr></thead><tbody>
-{{range .Images}}<tr><td><a href="/images/{{.Digest}}">{{.Ref}}</a></td><td>{{range .Owners}}{{.}}<br>{{else}}<span class="note">unattributed</span>{{end}}</td><td>{{.State}}{{with .SupersededBy}}<div class="note">superseded by {{.}}</div>{{end}}</td><td>{{.Scan}}</td><td>{{.Crit}}</td><td>{{.High}}</td><td>{{.Med}}</td><td>{{.Low}}</td><td>{{.Retired}}</td><td>{{.Suggested}}</td><td>{{if .SLA}}breached{{end}}</td></tr>
+<table><thead><tr><th>Image</th><th>Owner</th><th>State</th><th>Scan</th><th>Crit</th><th>High</th><th>Med</th><th>Low</th><th>To review</th><th>Dismissed</th><th>SLA</th></tr></thead><tbody>
+{{range .Images}}<tr><td><a href="/images/{{.Digest}}">{{.Ref}}</a></td><td>{{range .Owners}}{{.}}<br>{{else}}<span class="note">unattributed</span>{{end}}</td><td>{{.State}}{{with .SupersededBy}}<div class="note">superseded by {{.}}</div>{{end}}</td><td>{{.Scan}}</td><td>{{.Crit}}</td><td>{{.High}}</td><td>{{.Med}}</td><td>{{.Low}}</td><td>{{.ToReview}}</td><td>{{.Dismissed}}</td><td>{{if .SLA}}breached{{end}}</td></tr>
 {{else}}<tr><td colspan="11">No images.</td></tr>{{end}}</tbody></table>{{end}}
