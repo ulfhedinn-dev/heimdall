@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/mod/semver"
 
@@ -54,10 +55,18 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	failed := false
 	for _, ref := range flag.Args() {
 		if err := validate(context.Background(), snap, ref, v1.Platform{OS: osArch[0], Architecture: osArch[1]}, *extract, *asJSON); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", ref, err)
+			failed = true
 		}
+	}
+	if n := rangeFailures + versionsNotComparable; n > 0 {
+		fmt.Fprintf(os.Stderr, "WARNING: %d advisory range lookups failed and %d versions could not be compared; those advisories are counted as applying, so the totals can be too high\n", rangeFailures, versionsNotComparable)
+	}
+	if failed {
+		os.Exit(1)
 	}
 }
 
@@ -261,6 +270,11 @@ func moduleIn(e govulndb.Entry, module string) bool {
 var (
 	rangeMu    sync.Mutex
 	rangeCache = map[string][]osvRange{}
+	// rangeFailures counts advisories whose OSV range could not be fetched
+	// or parsed; versionsNotComparable counts versions that are not valid
+	// semver. Both are treated as "applies", which can only inflate counts.
+	rangeFailures, versionsNotComparable int
+	rangeClient                          = &http.Client{Timeout: 30 * time.Second}
 )
 
 type osvRange struct {
@@ -275,7 +289,8 @@ func ranges(id string) []osvRange {
 		return r
 	}
 	var out []osvRange
-	resp, err := http.Get("https://vuln.go.dev/ID/" + id + ".json")
+	ok := false
+	resp, err := rangeClient.Get("https://vuln.go.dev/ID/" + id + ".json")
 	if err == nil {
 		defer func() { _ = resp.Body.Close() }()
 		var o struct {
@@ -286,13 +301,17 @@ func ranges(id string) []osvRange {
 				}
 			}
 		}
-		if json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&o) == nil {
+		if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&o) == nil {
+			ok = true
 			for _, a := range o.Affected {
 				for _, r := range a.Ranges {
 					out = append(out, osvRange{Module: a.Package.Name, Events: r.Events})
 				}
 			}
 		}
+	}
+	if !ok {
+		rangeFailures++
 	}
 	rangeCache[id] = out
 	return out
@@ -311,7 +330,13 @@ func semverOf(v string) string {
 func inRange(id, module, version string) bool {
 	rs := ranges(id)
 	v := semverOf(version)
-	if len(rs) == 0 || !semver.IsValid(v) {
+	if !semver.IsValid(v) {
+		rangeMu.Lock()
+		versionsNotComparable++
+		rangeMu.Unlock()
+		return true
+	}
+	if len(rs) == 0 {
 		return true
 	}
 	any := false
