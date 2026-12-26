@@ -11,7 +11,9 @@ package elfdeps
 
 import (
 	"bytes"
+	"cmp"
 	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -142,6 +144,21 @@ func checkDynamicSections(f *elf.File, ra io.ReaderAt, dp *elf.Prog) error {
 	bad := func(msg string) error {
 		return fmt.Errorf("%w: section headers disagree with PT_DYNAMIC: %s", ErrUnreadable, msg)
 	}
+	if f.Class != elf.ELFCLASS64 {
+		return bad("only 64-bit ELF files are supported")
+	}
+	var loads []*elf.Prog
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_LOAD {
+			loads = append(loads, p)
+		}
+	}
+	slices.SortFunc(loads, func(a, b *elf.Prog) int { return cmp.Compare(a.Vaddr, b.Vaddr) })
+	for i := 1; i < len(loads); i++ {
+		if loads[i].Vaddr < loads[i-1].Vaddr+loads[i-1].Memsz {
+			return bad("overlapping PT_LOAD segments (the loader's mapping would be ambiguous)")
+		}
+	}
 	dyn := f.SectionByType(elf.SHT_DYNAMIC)
 	if dyn == nil {
 		return bad("no dynamic section")
@@ -189,39 +206,100 @@ func checkDynamicSections(f *elf.File, ra io.ReaderAt, dp *elf.Prog) error {
 	case sym == nil || !hasSymtab || sym.Offset != symOff:
 		return bad("DT_SYMTAB is not the bytes of the dynamic symbol section")
 	}
-	count, err := symbolCount(f, ra, mapped)
+	count, err := symbolCount(f, ra, value, mapped)
 	if err != nil {
 		return bad(err.Error())
 	}
-	ent := uint64(24)
-	if f.Class == elf.ELFCLASS32 {
-		ent = 16
-	}
+	const ent = 24
 	if sym.FileSize/ent < count {
 		return bad(fmt.Sprintf("the dynamic symbol section holds %d symbols but the hash table lists %d", sym.FileSize/ent, count))
 	}
 	return nil
 }
 
-// symbolCount returns the number of dynamic symbols from DT_HASH (nchain) or
-// DT_GNU_HASH (the end of the last chain).
-func symbolCount(f *elf.File, ra io.ReaderAt, mapped func(elf.DynTag) (uint64, bool)) (uint64, error) {
+// symbolCount returns how many dynamic symbols the loader can see: the larger
+// of what DT_HASH and DT_GNU_HASH list (when present) and one more than the
+// highest symbol index any relocation refers to. A file with no hash table at
+// all is an error, as the count could not be bounded.
+func symbolCount(f *elf.File, ra io.ReaderAt, value func(elf.DynTag) (uint64, bool), mapped func(elf.DynTag) (uint64, bool)) (uint64, error) {
 	bo := f.ByteOrder
 	word := func(off uint64) (uint32, error) {
 		var b [4]byte
 		if _, err := ra.ReadAt(b[:], int64(off)); err != nil {
-			return 0, fmt.Errorf("hash table unreadable: %v", err)
+			return 0, fmt.Errorf("hash or relocation table unreadable: %v", err)
 		}
 		return bo.Uint32(b[:]), nil
 	}
+	var count uint64
+	have := false
 	if off, ok := mapped(elf.DT_HASH); ok {
 		n, err := word(off + 4)
-		return uint64(n), err
+		if err != nil {
+			return 0, err
+		}
+		count, have = max(count, uint64(n)), true
 	}
-	off, ok := mapped(elf.DT_GNU_HASH)
-	if !ok {
+	if off, ok := mapped(elf.DT_GNU_HASH); ok {
+		n, err := gnuHashCount(word, off)
+		if err != nil {
+			return 0, err
+		}
+		count, have = max(count, n), true
+	}
+	if !have {
 		return 0, errors.New("no DT_HASH or DT_GNU_HASH to count the dynamic symbols")
 	}
+	// Relocations index the symbol table directly.
+	for _, t := range []struct {
+		addr, size elf.DynTag
+		ent        uint64
+	}{
+		{elf.DT_RELA, elf.DT_RELASZ, 24},
+		{elf.DT_REL, elf.DT_RELSZ, 16},
+	} {
+		n, err := maxRelocSym(bo, word, mapped, value, t.addr, t.size, t.ent)
+		if err != nil {
+			return 0, err
+		}
+		count = max(count, n)
+	}
+	ent := uint64(24)
+	if k, ok := value(elf.DT_PLTREL); ok && k == uint64(elf.DT_REL) {
+		ent = 16
+	}
+	n, err := maxRelocSym(bo, word, mapped, value, elf.DT_JMPREL, elf.DT_PLTRELSZ, ent)
+	if err != nil {
+		return 0, err
+	}
+	return max(count, n), nil
+}
+
+// maxRelocSym returns one more than the highest symbol index in a relocation
+// table, or 0 if the table is absent.
+func maxRelocSym(bo binary.ByteOrder, word func(uint64) (uint32, error), mapped func(elf.DynTag) (uint64, bool), value func(elf.DynTag) (uint64, bool), addr, size elf.DynTag, ent uint64) (uint64, error) {
+	off, ok := mapped(addr)
+	if !ok {
+		return 0, nil
+	}
+	sz, _ := value(size)
+	var top uint64
+	for i := uint64(0); i < sz/ent; i++ {
+		// r_info is the second 8-byte word; the symbol is its high half.
+		hi := uint64(12)
+		if bo == binary.BigEndian {
+			hi = 8
+		}
+		sym, err := word(off + i*ent + hi)
+		if err != nil {
+			return 0, err
+		}
+		top = max(top, uint64(sym)+1)
+	}
+	return top, nil
+}
+
+// gnuHashCount returns the number of symbols a DT_GNU_HASH table covers.
+func gnuHashCount(word func(uint64) (uint32, error), off uint64) (uint64, error) {
 	nbuckets, err := word(off)
 	if err != nil {
 		return 0, err
@@ -234,11 +312,7 @@ func symbolCount(f *elf.File, ra io.ReaderAt, mapped func(elf.DynTag) (uint64, b
 	if err != nil {
 		return 0, err
 	}
-	bw := uint64(8)
-	if f.Class == elf.ELFCLASS32 {
-		bw = 4
-	}
-	buckets := off + 16 + uint64(bloom)*bw
+	buckets := off + 16 + uint64(bloom)*8 // 64-bit bloom words
 	chains := buckets + uint64(nbuckets)*4
 	var last uint32
 	for i := uint32(0); i < nbuckets; i++ {

@@ -5,6 +5,8 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"errors"
+	"os"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -29,6 +31,10 @@ type spec struct {
 	decoy                                            bool            // point the .dynamic section header elsewhere
 	badStr                                           bool            // DT_STRTAB does not match the section
 	badStrOff, badSymOff, shortDyn, shortSym, noHash bool            // header edits
+	gnu                                              bool            // GNU hash table instead of DT_HASH
+	gnuNoTerm                                        bool            // GNU hash chain without a terminator
+	overlap                                          bool            // a second, overlapping PT_LOAD
+	relSym                                           int             // add a RELA entry referring to this symbol index (0 = none)
 }
 
 type strtab struct{ b []byte }
@@ -69,7 +75,7 @@ func build(sp spec) []byte {
 	if sp.pie {
 		dyn(elf.DT_FLAGS_1, uint64(elf.DF_1_PIE))
 	}
-	strtabPos, symtabPos, strszPos, hashPos := -1, -1, -1, -1
+	strtabPos, symtabPos, strszPos, hashPos, relaPos := -1, -1, -1, -1, -1
 	if !sp.noDyn && !sp.noAddrs {
 		strtabPos = len(dynamic)
 		dyn(elf.DT_STRTAB, 0)
@@ -79,7 +85,16 @@ func build(sp spec) []byte {
 		dyn(elf.DT_STRSZ, 0)
 		if !sp.noHash {
 			hashPos = len(dynamic)
-			dyn(elf.DT_HASH, 0)
+			if sp.gnu {
+				dyn(elf.DT_GNU_HASH, 0)
+			} else {
+				dyn(elf.DT_HASH, 0)
+			}
+		}
+		if sp.relSym > 0 {
+			relaPos = len(dynamic)
+			dyn(elf.DT_RELA, 0)
+			dyn(elf.DT_RELASZ, 24)
 		}
 	}
 	dyn(elf.DT_NULL, 0)
@@ -111,13 +126,44 @@ func build(sp spec) []byte {
 	}
 	if !sp.noDyn {
 		var hash []byte
-		hash = le.AppendUint32(hash, 1)
-		hash = le.AppendUint32(hash, uint32(len(dynsym)/24))
-		hash = le.AppendUint32(hash, 0)
-		for i := 0; i < len(dynsym)/24; i++ {
+		total := len(dynsym) / 24
+		htype := elf.SHT_HASH
+		if sp.gnu {
+			htype = elf.SectionType(0x6ffffff6)
+			symoff := 1 + len(sp.imports)
+			hash = le.AppendUint32(hash, 1)
+			hash = le.AppendUint32(hash, uint32(symoff))
+			hash = le.AppendUint32(hash, 1)
 			hash = le.AppendUint32(hash, 0)
+			hash = le.AppendUint64(hash, 0) // bloom
+			if total > symoff {
+				hash = le.AppendUint32(hash, uint32(symoff))
+				for i := symoff; i < total; i++ {
+					v := uint32(0)
+					if i == total-1 && !sp.gnuNoTerm {
+						v = 1
+					}
+					hash = le.AppendUint32(hash, v)
+				}
+			} else {
+				hash = le.AppendUint32(hash, 0)
+			}
+		} else {
+			hash = le.AppendUint32(hash, 1)
+			hash = le.AppendUint32(hash, uint32(total))
+			hash = le.AppendUint32(hash, 0)
+			for i := 0; i < total; i++ {
+				hash = le.AppendUint32(hash, 0)
+			}
 		}
-		secs = append(secs, sec{name: ".hash", typ: elf.SHT_HASH, flags: 2, data: hash, link: 3, entsize: 4, addralgn: 4}) // 5
+		secs = append(secs, sec{name: ".hash", typ: htype, flags: 2, data: hash, link: 3, entsize: 4, addralgn: 4}) // 5
+	}
+	if !sp.noDyn && sp.relSym > 0 {
+		var rela []byte
+		rela = le.AppendUint64(rela, 0)
+		rela = le.AppendUint64(rela, uint64(sp.relSym)<<32|7)
+		rela = le.AppendUint64(rela, 0)
+		secs = append(secs, sec{name: ".rela.dyn", typ: elf.SHT_RELA, flags: 2, data: rela, link: 3, entsize: 24, addralgn: 8}) // 6
 	}
 	secs = append(secs, sec{name: ".shstrtab", typ: elf.SHT_STRTAB, addralgn: 1})
 	shIdx := uint16(len(secs) - 1)
@@ -155,6 +201,9 @@ func build(sp spec) []byte {
 		phnum++
 	}
 	phnum++ // PT_LOAD over the whole file, identity mapped
+	if sp.overlap {
+		phnum++
+	}
 	phoff := body.Len()
 	body.Write(make([]byte, phnum*56))
 	offs := make([]int, len(secs))
@@ -172,6 +221,9 @@ func build(sp spec) []byte {
 			le.PutUint64(secs[4].data[strtabPos+8:], v)
 			le.PutUint64(secs[4].data[symtabPos+8:], uint64(offs[3]))
 			le.PutUint64(secs[4].data[strszPos+8:], uint64(len(secs[2].data)))
+			if relaPos >= 0 {
+				le.PutUint64(secs[4].data[relaPos+8:], uint64(offs[6]))
+			}
 			if hashPos >= 0 {
 				le.PutUint64(secs[4].data[hashPos+8:], uint64(offs[5]))
 			}
@@ -228,6 +280,9 @@ func build(sp spec) []byte {
 		phs = append(phs, ph(elf.PT_DYNAMIC, uint64(offs[4]), uint64(len(secs[4].data)))...)
 	}
 	phs = append(phs, ph(elf.PT_LOAD, 0, uint64(len(out)))...)
+	if sp.overlap {
+		phs = append(phs, ph(elf.PT_LOAD, 0, uint64(len(out)))...)
+	}
 	copy(out[phoff:], phs)
 	copy(out, "\x7fELF\x02\x01\x01")
 	le.PutUint16(out[16:], uint16(sp.typ))
@@ -393,20 +448,69 @@ func TestSectionHeaderTamperingIsUnreadable(t *testing.T) {
 		t.Fatalf("untampered: %v", err)
 	}
 	for name, mod := range map[string]func(*spec){
-		"dynamic section retyped":   func(s *spec) { s.retype = elf.SHT_PROGBITS },
-		"decoy dynamic section":     func(s *spec) { s.decoy = true },
-		"DT_STRTAB mismatch":        func(s *spec) { s.badStr = true },
-		"no DT_STRTAB":              func(s *spec) { s.noAddrs = true },
-		"dynstr offset redirected":  func(s *spec) { s.badStrOff = true },
-		"dynsym offset redirected":  func(s *spec) { s.badSymOff = true },
-		"dynamic section shortened": func(s *spec) { s.shortDyn = true },
-		"dynsym section shortened":  func(s *spec) { s.shortSym = true },
-		"no hash table":             func(s *spec) { s.noHash = true },
+		"dynamic section retyped":     func(s *spec) { s.retype = elf.SHT_PROGBITS },
+		"decoy dynamic section":       func(s *spec) { s.decoy = true },
+		"DT_STRTAB mismatch":          func(s *spec) { s.badStr = true },
+		"no DT_STRTAB":                func(s *spec) { s.noAddrs = true },
+		"dynstr offset redirected":    func(s *spec) { s.badStrOff = true },
+		"dynsym offset redirected":    func(s *spec) { s.badSymOff = true },
+		"dynamic section shortened":   func(s *spec) { s.shortDyn = true },
+		"dynsym section shortened":    func(s *spec) { s.shortSym = true },
+		"no hash table":               func(s *spec) { s.noHash = true },
+		"overlapping PT_LOAD":         func(s *spec) { s.overlap = true },
+		"relocation beyond dynsym":    func(s *spec) { s.relSym = 9 },
+		"gnu hash without terminator": func(s *spec) { s.gnu, s.gnuNoTerm, s.defined = true, true, []string{"f"} },
 	} {
 		sp := base
 		mod(&sp)
 		if _, err := read(t, sp); !errors.Is(err, ErrUnreadable) {
 			t.Errorf("%s: err = %v, want ErrUnreadable", name, err)
 		}
+	}
+}
+
+func TestGNUHashAccepted(t *testing.T) {
+	for _, sp := range []spec{
+		{typ: elf.ET_DYN, interp: true, needed: []string{"libssl.so.3"}, imports: []string{"SSL_read", "SSL_new"}, defined: []string{"f", "g"}, gnu: true},
+		{typ: elf.ET_DYN, interp: true, needed: []string{"libssl.so.3"}, imports: []string{"SSL_read"}, gnu: true}, // no exported symbols
+		{typ: elf.ET_DYN, interp: true, imports: []string{"a", "b"}, relSym: 2},                                    // relocation inside the table
+	} {
+		info, err := read(t, sp)
+		if err != nil {
+			t.Fatalf("%+v: %v", sp, err)
+		}
+		if len(info.Imports) != len(sp.imports) {
+			t.Errorf("Imports = %v", info.Imports)
+		}
+	}
+}
+
+// A real distro binary must not be rejected: the checks are strict, and a
+// bug in them would make every real file Unknown.
+func TestRealBinaries(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs ELF files from the host")
+	}
+	found := 0
+	for _, p := range []string{"/bin/ls", "/usr/bin/ls", "/bin/sh", "/usr/bin/env", "/lib/x86_64-linux-gnu/libc.so.6", "/lib/aarch64-linux-gnu/libc.so.6", "/usr/lib/x86_64-linux-gnu/libz.so.1", "/lib/ld-musl-x86_64.so.1"} {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		st, _ := f.Stat()
+		info, err := Read(f, st.Size(), []string{"libssl.so"})
+		_ = f.Close()
+		if errors.Is(err, ErrNotELF) {
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", p, err)
+			continue
+		}
+		found++
+		t.Logf("%s: soname=%q needed=%v imports=%d executable=%v", p, info.Soname, info.Needed, len(info.Imports), info.Executable)
+	}
+	if found == 0 {
+		t.Skip("no ELF files found")
 	}
 }
