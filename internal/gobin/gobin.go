@@ -71,7 +71,7 @@ func Read(ra io.ReaderAt) (*Info, error) {
 		if len(ef.Sections) == 0 {
 			return nil, fmt.Errorf("%w: ELF without a section table (packed?): %v", ErrNotGo, err)
 		}
-		if ef.Section(".gopclntab") != nil || ef.Section(".go.buildinfo") != nil {
+		if pclntabSection(ef) != nil || ef.Section(".go.buildinfo") != nil {
 			return nil, fmt.Errorf("%w: Go function tables without readable build info: %v", ErrNotGo, err)
 		}
 		return nil, fmt.Errorf("%w: %v", ErrNoBuildInfo, err)
@@ -89,7 +89,7 @@ func Read(ra io.ReaderAt) (*Info, error) {
 		return nil, fmt.Errorf("%w: %v", ErrNotGo, err)
 	}
 	defer func() { _ = f.Close() }()
-	sec := f.Section(".gopclntab")
+	sec := pclntabSection(f)
 	if sec == nil || sec.Type == elf.SHT_NOBITS {
 		return nil, fmt.Errorf("%w: no .gopclntab section", ErrNotGo)
 	}
@@ -103,6 +103,18 @@ func Read(ra io.ReaderAt) (*Info, error) {
 	}
 	info.pkgs = pkgs
 	return info, nil
+}
+
+// pclntabSection finds the function tables: ".gopclntab", or
+// ".data.rel.ro.gopclntab" in position-independent and externally linked
+// builds (what alpine's yq and other cgo or PIE builds have).
+func pclntabSection(f *elf.File) *elf.Section {
+	for _, name := range []string{".gopclntab", ".data.rel.ro.gopclntab"} {
+		if s := f.Section(name); s != nil {
+			return s
+		}
+	}
+	return nil
 }
 
 // nameTab returns the funcnametab of a Go 1.20+ pclntab.
