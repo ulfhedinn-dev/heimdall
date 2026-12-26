@@ -97,7 +97,7 @@ var stdlibRoots = []*regexp.Regexp{
 	regexp.MustCompile(`^/usr(/local)?/lib(64)?/pypy3[.0-9]*/`),
 	regexp.MustCompile(`^/usr/share/perl/[0-9]`),
 	regexp.MustCompile(`^/usr/lib/[a-z0-9_]+-linux-[a-z0-9]+/perl/[0-9]`),
-	regexp.MustCompile(`^/usr(/local)?/(lib|lib64|share)/perl5/(core_perl/)?[0-9]`),
+	regexp.MustCompile(`^/usr(/local)?/(lib|lib64|share)/perl5/(core_perl/|[0-9])`),
 	regexp.MustCompile(`^/usr/(lib|lib64)/ruby/[0-9]`),
 }
 
