@@ -90,7 +90,9 @@ func (r *LinkageRule) matchSymbol(s string) bool {
 
 var linkageNotCovered = []string{
 	"a statically linked or vendored copy of the library inside an executable",
-	"a library name built at runtime, or code loaded through FFI from a name the image does not contain",
+	"a library name built at runtime, or loaded by short name (find_library(\"ssl\"), ffi_lib 'z') in an image with no scripting runtime",
+	"names inside compressed archives (jars, wheels, zip apps, tarballs): only the files of the image filesystem are searched",
+	"libraries found through RPATH or LD_LIBRARY_PATH under a name the image does not contain, and NEEDED entries that resolve to no file of the image",
 	"programs a person starts in the container with a shell, or executables brought in by volumes",
 }
 
@@ -111,6 +113,13 @@ var opensslQUIC = LinkageRule{
 		"SSL_get_stream_read_state", "SSL_get_stream_write_state", "SSL_get_stream_type", "SSL_get_stream_id",
 		"SSL_is_listener", "SSL_is_domain", "SSL_get0_connection", "SSL_get0_listener", "SSL_get0_domain",
 		"SSL_set_blocking_mode", "SSL_get_blocking_mode", "SSL_set1_initial_peer_addr",
+		"SSL_new_from_listener", "SSL_listen", "SSL_poll", "SSL_shutdown_ex", "SSL_write_ex2", "SSL_stream_reset",
+		"SSL_get_stream_read_error_code", "SSL_get_stream_write_error_code", "SSL_get_rpoll_descriptor",
+		"SSL_get_wpoll_descriptor", "SSL_net_read_desired", "SSL_net_write_desired", "SSL_get_event_handling_mode",
+		"SSL_set_event_handling_mode", "SSL_get_value_uint", "SSL_set_value_uint", "SSL_get_feature_request_uint",
+		"SSL_set_feature_request_uint", "SSL_get_feature_peer_request_uint", "SSL_get_feature_negotiated_uint",
+		// The TLS callback API third-party QUIC stacks (ngtcp2) use.
+		"SSL_set_quic_tls_*", "SSL_get_quic_tls_*",
 	},
 	Condition:     "an application using OpenSSL's QUIC stack",
 	NotCovered:    linkageNotCovered,
@@ -152,7 +161,7 @@ var zlibGz = LinkageRule{
 		"gzopen", "gzopen64", "gzdopen", "gzbuffer", "gzsetparams", "gzread", "gzfread", "gzwrite", "gzfwrite",
 		"gzprintf", "gzvprintf", "gzputs", "gzputc", "gzgets", "gzgetc", "gzungetc", "gzflush", "gzseek",
 		"gzseek64", "gzrewind", "gztell", "gztell64", "gzoffset", "gzoffset64", "gzeof", "gzdirect",
-		"gzclose", "gzclose_r", "gzclose_w", "gzerror", "gzclearerr",
+		"gzclose", "gzclose_r", "gzclose_w", "gzerror", "gzclearerr", "gzgetc_",
 	},
 	Condition:     "an application using zlib's gz file API",
 	NotCovered:    linkageNotCovered,
@@ -161,12 +170,21 @@ var zlibGz = LinkageRule{
 	Justification: "vulnerable_code_not_in_execute_path",
 }
 
+// muslLibraries are the C library names of every architecture musl supports.
+func muslLibraries() []string {
+	var out []string
+	for _, a := range []string{"x86_64", "aarch64", "armhf", "arm", "i386", "riscv64", "ppc64le", "s390x", "loongarch64", "mips", "mips64", "powerpc", "powerpc64"} {
+		out = append(out, "libc.musl-"+a+".so.1", "ld-musl-"+a+".so.1")
+	}
+	return out
+}
+
 var muslRegcomp = LinkageRule{
 	ID:        "linkage-musl-regcomp",
 	Version:   1,
 	VulnIDs:   []string{"CVE-2026-107891"},
 	Packages:  []string{"musl"},
-	Libraries: []string{"libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "ld-musl-x86_64.so.1", "ld-musl-aarch64.so.1"},
+	Libraries: muslLibraries(),
 	Stems:     []string{"libc.musl-", "ld-musl-"},
 	Symbols:   []string{"regcomp"},
 	// Any executable can have musl linked in statically.
@@ -193,7 +211,20 @@ type LinkageQuery struct {
 	// Symbols are the entry points whose imports are recorded; a name
 	// ending in "*" is a prefix.
 	Symbols []string
+	// FFI are markers of code that loads libraries by a name it builds or
+	// looks up (ctypes, find_library, ffi_lib ...). They are searched in
+	// files other than ELF files.
+	FFI []string
 }
+
+// ffiMarkers say that a file may load a library by a short or computed name.
+var ffiMarkers = []string{
+	"ctypes", "cffi", "find_library", "ffi_lib", "fiddle", "ffi.load", "ffi-napi", "node-ffi", "koffi",
+	"native.load", "system.loadlibrary", "jna", "dynamiclibrary", "libloading", "dlopen", "dl.open", "loadlibrary",
+}
+
+// maxFFIListed is how many files with FFI markers are listed.
+const maxFFIListed = 20
 
 // LinkageFile is one ELF file of an image.
 type LinkageFile struct {
@@ -217,6 +248,8 @@ type LinkageImage struct {
 	Files          []LinkageFile
 	Scripts        []LinkageScript // only scripts that mention a term
 	Interpreters   []string        // distinct script interpreters, sorted
+	FFIFiles       []string        // files other than ELF files with FFI markers (at most maxFFIListed)
+	FFICount       int             // how many such files there are
 	ConfigMentions []string        // terms found in the image config
 	// Unreadable are ELF files that could not be read ("path: reason") and
 	// Gaps other things not inspected. Either makes a verdict Unknown.
@@ -290,8 +323,12 @@ func evalLinkage(rule *LinkageRule, img LinkageImage) linkageVerdict {
 		}
 		v.checked = append(v.checked, fmt.Sprintf("no ELF file other than the library imports any of its %d entry points (%s)", len(rule.Symbols), strings.Join(limit(rule.Symbols, 4), ", ")+", ..."))
 	} else {
-		v.affected = append(v.affected, reachedBy(img, providers)...)
-		v.checked = append(v.checked, "no executable reaches the library through DT_NEEDED")
+		reached, orphans := reachedBy(img, providers)
+		v.affected = append(v.affected, reached...)
+		for _, o := range orphans {
+			v.unknown = append(v.unknown, fmt.Sprintf("%s links the library, but no executable or library links it (a plugin or module loaded by name?)", o))
+		}
+		v.checked = append(v.checked, "no executable reaches the library through DT_NEEDED, and every ELF file linking it is itself linked by another file")
 	}
 
 	// 2. Names as data: dlopen, dlsym and exec by name.
@@ -336,14 +373,37 @@ func evalLinkage(rule *LinkageRule, img LinkageImage) linkageVerdict {
 }
 
 // reachedBy lists the executables that load a provider, directly or through
-// other libraries ("exe -> lib -> provider").
-func reachedBy(img LinkageImage, providers []int) []string {
+// other libraries ("exe -> lib -> provider"), and the "orphans": ELF files
+// that link a provider (directly or through other files) but that no file
+// links and that are not executables. An orphan can only be loaded by name,
+// as a plugin or module.
+func reachedBy(img LinkageImage, providers []int) (reached, orphans []string) {
 	byName := map[string][]int{}
+	add := func(n string, i int) {
+		if !slices.Contains(byName[n], i) {
+			byName[n] = append(byName[n], i)
+		}
+	}
 	for i, f := range img.Files {
 		if f.Soname != "" {
-			byName[f.Soname] = append(byName[f.Soname], i)
+			add(f.Soname, i)
 		}
-		byName[path.Base(f.Path)] = append(byName[path.Base(f.Path)], i)
+		base := path.Base(f.Path)
+		add(base, i)
+		// A NEEDED name without a version ("libmid.so") is a symlink to a
+		// versioned file.
+		if k := strings.Index(base, ".so"); k > 0 {
+			add(base[:k+3], i)
+		}
+	}
+	resolve := func(n string) []int { return byName[path.Base(n)] }
+	incoming := map[int]bool{}
+	for _, f := range img.Files {
+		for _, n := range f.Needed {
+			for _, j := range resolve(n) {
+				incoming[j] = true
+			}
+		}
 	}
 	parent := map[int]int{}
 	var queue []int
@@ -353,33 +413,55 @@ func reachedBy(img LinkageImage, providers []int) []string {
 			queue = append(queue, i)
 		}
 	}
-	reached := map[int]bool{}
 	for len(queue) > 0 {
 		i := queue[0]
 		queue = queue[1:]
 		for _, n := range img.Files[i].Needed {
-			for _, j := range byName[n] {
-				if _, ok := parent[j]; ok {
-					continue
+			for _, j := range resolve(n) {
+				if _, ok := parent[j]; !ok {
+					parent[j] = i
+					queue = append(queue, j)
 				}
-				parent[j] = i
-				queue = append(queue, j)
 			}
 		}
 	}
-	var out []string
 	for _, p := range providers {
-		if _, ok := parent[p]; !ok || reached[p] {
+		if _, ok := parent[p]; !ok {
 			continue
 		}
-		reached[p] = true
 		var chain []string
 		for i := p; i >= 0; i = parent[i] {
 			chain = append([]string{img.Files[i].Path}, chain...)
 		}
-		out = append(out, strings.Join(chain, " -> "))
+		reached = append(reached, strings.Join(chain, " -> "))
 	}
-	return out
+	// Files that link a provider, through any number of files.
+	links := map[int]bool{}
+	for _, p := range providers {
+		links[p] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for i, f := range img.Files {
+			if links[i] {
+				continue
+			}
+			for _, n := range f.Needed {
+				if slices.ContainsFunc(resolve(n), func(j int) bool { return links[j] }) {
+					links[i], changed = true, true
+					break
+				}
+			}
+		}
+	}
+	for i, f := range img.Files {
+		if links[i] && !slices.Contains(providers, i) && !f.Executable && !incoming[i] {
+			orphans = append(orphans, f.Path)
+		}
+	}
+	sort.Strings(reached)
+	sort.Strings(orphans)
+	return reached, orphans
 }
 
 // runtimeBindings returns why a scripting runtime may use the library: the
@@ -400,6 +482,10 @@ func runtimeBindings(rule *LinkageRule, img LinkageImage, providers []int) []str
 		return nil
 	}
 	var out []string
+	if img.FFICount > 0 {
+		out = append(out, fmt.Sprintf("a scripting runtime is present (%s) and %d file(s) use FFI or load libraries by name, which can reach the library under a short name: %s",
+			strings.Join(limit(runtimes, 2), ", "), img.FFICount, strings.Join(limit(img.FFIFiles, 3), ", ")))
+	}
 	for i, f := range img.Files {
 		if slices.Contains(providers, i) {
 			continue
@@ -427,6 +513,7 @@ func linkageQuery(rules []*LinkageRule) LinkageQuery {
 			q.Terms = append(q.Terms, strings.TrimSuffix(s, "*"))
 		}
 	}
+	q.FFI = slices.Clone(ffiMarkers)
 	slices.Sort(q.Terms)
 	q.Terms = slices.Compact(q.Terms)
 	slices.Sort(q.Symbols)
@@ -509,7 +596,18 @@ func (e *Engine) judgeLinkage(ctx context.Context, inv *heimdallv1alpha1.ImageIn
 		}
 		v.unknown = append(v.unknown, pr.Gaps...)
 	}
+	// A pod, its image config or its environment that names the library
+	// (LD_PRELOAD, LD_LIBRARY_PATH, a mounted config).
+	if e.Pods != nil && len(r.Stems) > 0 {
+		pr := e.Pods.Inspect(ctx, inv.Spec.Pods, &Rule{ID: r.ID, Condition: r.Condition, Patterns: r.Stems})
+		for _, h := range pr.Hits {
+			v.unknown = append(v.unknown, fmt.Sprintf("%s names %q (the library may be loaded by name)", h.Where, h.Pattern))
+		}
+		v.unknown = append(v.unknown, pr.Gaps...)
+	}
 	v.unknown = append(v.unknown, gaps...)
+	slices.Sort(v.unknown)
+	v.unknown = slices.Compact(v.unknown)
 	head := fmt.Sprintf("%s (source %s)", r.Condition, r.Source)
 	switch {
 	case len(v.affected) > 0:
@@ -542,6 +640,9 @@ func (e *Engine) linkageImage(ctx context.Context, inv *heimdallv1alpha1.ImageIn
 	}
 	for _, s := range q.Symbols {
 		fmt.Fprintln(h, "s", s)
+	}
+	for _, s := range q.FFI {
+		fmt.Fprintln(h, "f", s)
 	}
 	key := fmt.Sprintf("linkage|%s|%s/%s|%d|%s", inv.Spec.ImageDigest, e.ScanPlatform.OS, e.ScanPlatform.Architecture, linkageEngineVersion, hex.EncodeToString(h.Sum(nil)[:8]))
 	if res, err, ok := e.lcached(key); ok {
@@ -594,7 +695,7 @@ func (e *Engine) linkageImage(ctx context.Context, inv *heimdallv1alpha1.ImageIn
 
 // linkageEngineVersion is bumped when the image reading or the evaluation
 // changes, so cached results are recomputed.
-const linkageEngineVersion = 1
+const linkageEngineVersion = 2
 
 func (e *Engine) lcached(key string) (LinkageImage, error, bool) { //nolint:revive // the bool reports a cache hit
 	e.mu.Lock()

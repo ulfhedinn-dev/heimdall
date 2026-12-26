@@ -93,7 +93,7 @@ func TestEvalLinkageWholeLibrary(t *testing.T) {
 		{"nothing links it", []LinkageFile{ldb, smblib, elfExe("/usr/bin/app", "libc.so.6")}, "clean", ""},
 		{"executable links it directly", []LinkageFile{ldb, elfExe("/usr/bin/ldbsearch", "libldb.so.2")}, "affected", "/usr/bin/ldbsearch -> /usr/lib64/libldb.so.2"},
 		{"executable links it through another library", []LinkageFile{ldb, smblib, elfExe("/usr/bin/smbclient", "libsmbclient.so.0")}, "affected", "/usr/bin/smbclient -> /usr/lib64/libsmbclient.so.0 -> /usr/lib64/libldb.so.2"},
-		{"only a library links it", []LinkageFile{ldb, smblib, elfLib("/usr/lib/libother.so.1", "libother.so.1", "libsmbclient.so.0")}, "clean", ""},
+		{"a library nothing links, that links it, may be a plugin", []LinkageFile{ldb, smblib, elfLib("/usr/lib/libother.so.1", "libother.so.1", "libsmbclient.so.0")}, "unknown", "libother.so.1 links the library"},
 		{"a library that is not provided is not a path", []LinkageFile{ldb, elfExe("/usr/bin/app", "libmissing.so.1")}, "clean", ""},
 		{"a package program named by a binary", []LinkageFile{ldb, func() LinkageFile { f := elfExe("/usr/bin/app"); f.Mentions = []string{"smbclient"}; return f }()}, "unknown", "smbclient"},
 	} {
@@ -106,6 +106,53 @@ func TestEvalLinkageWholeLibrary(t *testing.T) {
 				t.Errorf("evidence %q lacks %q", all, tc.text)
 			}
 		})
+	}
+}
+
+func TestEvalLinkagePluginsAndResolution(t *testing.T) {
+	ldb := elfLib("/usr/lib64/libldb.so.2", "libldb.so.2")
+	apache := elfExe("/usr/sbin/apache2", "libc.so.6")
+	plugin := elfLib("/usr/lib/apache2/modules/mod_x.so", "", "libldb.so.2")
+	// A module nobody links but that links the library: loaded by name.
+	v := evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, apache, plugin}})
+	if verdictOf(v) != "unknown" || !strings.Contains(strings.Join(v.unknown, "\n"), "mod_x.so") {
+		t.Errorf("plugin: %+v", v)
+	}
+	// The same module reached through the executable is Affected, not an orphan.
+	apache.Needed = []string{"mod_x.so"}
+	if got := verdictOf(evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, apache, plugin}})); got != "affected" {
+		t.Errorf("linked module: %s", got)
+	}
+	// A library that links the library through a chain of libraries that
+	// nothing links is an orphan too.
+	mid := elfLib("/usr/lib64/libmid.so.1", "libmid.so.1", "libldb.so.2")
+	top := elfLib("/usr/lib64/libtop.so.1", "libtop.so.1", "libmid.so.1")
+	v = evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, elfExe("/bin/app"), mid, top}})
+	if verdictOf(v) != "unknown" || strings.Contains(strings.Join(v.unknown, "\n"), "libmid") || !strings.Contains(strings.Join(v.unknown, "\n"), "libtop") {
+		t.Errorf("chain of libraries: %+v", v)
+	}
+	// NEEDED by path and by an unversioned name resolve.
+	exe := elfExe("/bin/app", "/usr/lib64/libmid.so")
+	if got := verdictOf(evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, mid, exe}})); got != "affected" {
+		t.Errorf("NEEDED by path or unversioned name: %s", got)
+	}
+}
+
+func TestEvalLinkageFFI(t *testing.T) {
+	libz := elfLib("/lib/libz.so.1", "libz.so.1")
+	app := elfExe("/usr/bin/tool", "libz.so.1")
+	img := LinkageImage{Files: []LinkageFile{libz, app}}
+	if got := verdictOf(evalLinkage(&zlibGz, img)); got != "clean" {
+		t.Fatalf("baseline: %s", got)
+	}
+	img.FFICount, img.FFIFiles = 2, []string{"/app/a.py"}
+	if got := verdictOf(evalLinkage(&zlibGz, img)); got != "clean" {
+		t.Errorf("FFI markers without a runtime: %s", got)
+	}
+	img.Files = append(img.Files, elfExe("/usr/bin/python3"))
+	v := evalLinkage(&zlibGz, img)
+	if verdictOf(v) != "unknown" || !strings.Contains(strings.Join(v.unknown, "\n"), "FFI") {
+		t.Errorf("runtime and FFI markers: %+v", v)
 	}
 }
 
@@ -132,6 +179,9 @@ func TestEvalLinkageStaticMusl(t *testing.T) {
 
 func TestLinkageQuery(t *testing.T) {
 	q := linkageQuery([]*LinkageRule{&opensslQUIC, &sambaLibs})
+	if !contains(q.FFI, "find_library") {
+		t.Errorf("ffi = %v", q.FFI)
+	}
 	for _, want := range []string{"libssl.so", "OSSL_QUIC_", "SSL_new_stream", "smbclient", "libldb.so"} {
 		if !contains(q.Terms, want) {
 			t.Errorf("terms lack %q", want)
@@ -232,6 +282,18 @@ func TestLinkageEngineVerdicts(t *testing.T) {
 		e.Assess(context.Background(), testInv(), rep, nil)
 		a := rep.Findings[0].Assessment
 		if a == nil || a.Status != scanner.AssessmentAffected || !strings.Contains(strings.Join(a.Evidence, "\n"), `"smbclient"`) {
+			t.Fatalf("assessment = %+v", a)
+		}
+	})
+	t.Run("a pod that names the library is Unknown", func(t *testing.T) {
+		e := linkageEngine(t, ModeSuggest, &fakeLinkage{img: cleanImg}, DefaultLinkageRules(), func(p *corev1.Pod) {
+			onNode(p)
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "LD_PRELOAD", Value: "/opt/libssl.so.3"})
+		}, arm)
+		rep := reportWith(finding)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		a := rep.Findings[0].Assessment
+		if a == nil || a.Status != scanner.AssessmentUnknown || !strings.Contains(strings.Join(a.Evidence, "\n"), "libssl.so") {
 			t.Fatalf("assessment = %+v", a)
 		}
 	})
@@ -352,17 +414,21 @@ func tarReaderOf(t *testing.T, files map[string]string) *tar.Reader {
 
 func TestReadLinkageFiles(t *testing.T) {
 	s := &RegistryImageSource{TempDir: t.TempDir()}
-	q := LinkageQuery{Terms: []string{"libssl.so", "smbclient"}, Symbols: []string{"SSL_new_stream"}}
+	q := LinkageQuery{Terms: []string{"libssl.so", "smbclient", "smbd", "libz.so"}, Symbols: []string{"SSL_new_stream"}, FFI: []string{"ctypes", "find_library"}}
 	var res LinkageImage
-	big := "#!/bin/sh\n" + strings.Repeat("x", maxLinkageScript)
+	bigJS := strings.Repeat("x", 3<<20) + " libz.so.1 "
 	tr := tarReaderOf(t, map[string]string{
-		"app/run.sh":     "#!/bin/sh\nexec smbclient //x\n",
-		"app/start":      "#!/usr/bin/env python3\nprint(1)\n",
-		"app/lib.py":     "import ctypes\nctypes.CDLL('libssl.so.3')\n",
-		"app/notes.txt":  "libssl.so is mentioned here but this is not a script\n",
-		"app/big.sh":     big,
-		"usr/bin/broken": "\x7fELF not really an elf file at all, just bytes",
-		"usr/bin/tiny":   "ab",
+		"app/run.sh":          "#!/bin/sh\nexec smbclient //x\n",
+		"app/start":           "#!/usr/bin/env python3\nprint(1)\n",
+		"app/lib.py":          "import ctypes\nctypes.CDLL(ctypes.util.find_library('z'))\n",
+		"app/notes.txt":       "libssl.so is mentioned in a text file\n",
+		"app/bundle.js":       bigJS,
+		"etc/supervisor.conf": "command=smbd -F\n",
+		"app/mod.pyc":         "\x00\x01libz.so.1\x00",
+		"opt/data":            "LIBSSL.SO in an extensionless file\n",
+		"opt/clean.txt":       "nothing here\n",
+		"usr/bin/broken":      "\x7fELF not really an elf file at all, just bytes",
+		"usr/bin/tiny":        "ab",
 	})
 	if err := s.readLinkage(context.Background(), tr, q, LinkageLimits{MaxFileBytes: 1 << 20, MaxImageBytes: 1 << 30}, &res); err != nil {
 		t.Fatal(err)
@@ -372,8 +438,14 @@ func TestReadLinkageFiles(t *testing.T) {
 		paths = append(paths, sc.Path+":"+strings.Join(sc.Mentions, ","))
 	}
 	got := strings.Join(sortedStrings(paths), " ")
-	if got != "/app/lib.py:libssl.so /app/run.sh:smbclient" {
-		t.Errorf("scripts = %s", got)
+	want := "/app/bundle.js:libz.so /app/lib.py: /app/mod.pyc:libz.so /app/notes.txt:libssl.so /app/run.sh:smbclient /etc/supervisor.conf:smbd /opt/data:libssl.so"
+	// lib.py has FFI markers only, so it is not a mention.
+	want = strings.Replace(want, "/app/lib.py: ", "", 1)
+	if got != want {
+		t.Errorf("scripts = %s\nwant     %s", got, want)
+	}
+	if res.FFICount != 1 || len(res.FFIFiles) != 1 || res.FFIFiles[0] != "/app/lib.py" {
+		t.Errorf("ffi = %d %v", res.FFICount, res.FFIFiles)
 	}
 	if strings.Join(res.Interpreters, ",") != "python3,sh" {
 		t.Errorf("interpreters = %v", res.Interpreters)
@@ -381,7 +453,7 @@ func TestReadLinkageFiles(t *testing.T) {
 	if len(res.Unreadable) != 1 || !strings.Contains(res.Unreadable[0], "/usr/bin/broken") {
 		t.Errorf("unreadable = %v", res.Unreadable)
 	}
-	if len(res.Gaps) != 1 || !strings.Contains(res.Gaps[0], "/app/big.sh") {
+	if len(res.Gaps) != 0 {
 		t.Errorf("gaps = %v", res.Gaps)
 	}
 	if ents, _ := os.ReadDir(s.TempDir); len(ents) != 0 {

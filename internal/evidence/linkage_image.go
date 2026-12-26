@@ -2,6 +2,7 @@ package evidence
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -22,18 +23,11 @@ import (
 	"github.com/ulfhedinn-dev/heimdall/internal/elfdeps"
 )
 
-// maxLinkageScript bounds a script that is searched.
-const maxLinkageScript = 1 << 20
-
-// scriptExt are file extensions searched as scripts even without a "#!" line
-// (Python, Perl, Ruby, JavaScript, PHP, Lua and shell sources).
-var scriptExt = []string{".py", ".pl", ".pm", ".rb", ".js", ".mjs", ".cjs", ".php", ".lua", ".sh", ".bash"}
-
 // InspectLinkage implements LinkageSource. The image is pulled by digest for
 // the platform and its filesystem streamed once. Every regular file is
 // recognised by its content: an ELF file is spooled to a temp file (the
-// reader needs random access), read and deleted before the next one; a script
-// ("#!" or a script extension, up to 1 MiB) is searched in memory.
+// reader needs random access), read and deleted before the next one; every
+// other file is streamed through the term search whatever its name or size.
 func (s *RegistryImageSource) InspectLinkage(ctx context.Context, imageRef, digest string, auth authn.Authenticator, plat v1.Platform, q LinkageQuery, lim LinkageLimits) (LinkageImage, error) {
 	ref, err := name.ParseReference(imageRef, name.WeakValidation)
 	if err != nil {
@@ -85,8 +79,25 @@ func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q
 	if err := os.MkdirAll(s.tempDir(), 0o700); err != nil {
 		return fmt.Errorf("spool file: %w", err)
 	}
+	// Every regular file that is not an ELF file is searched for the terms
+	// and the FFI markers, streamed, whatever its size or name. The search
+	// is case-insensitive; the matcher reports lowercase patterns.
+	original := map[string]string{}
+	var all []string
+	for _, t := range slices.Concat(q.Terms, q.FFI) {
+		if t != "" {
+			original[strings.ToLower(t)] = t
+			all = append(all, t)
+		}
+	}
+	isFFI := map[string]bool{}
+	for _, t := range q.FFI {
+		isFFI[t] = true
+	}
+	m := newMatcher(all)
 	interp := map[string]bool{}
-	var spooled int64
+	var spooled, searched int64
+	maxSearched := lim.MaxImageBytes * 4
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -98,25 +109,33 @@ func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q
 		if err != nil {
 			return fmt.Errorf("read image filesystem: %w", err)
 		}
-		if hdr.Typeflag != tar.TypeReg || hdr.Size < 4 {
+		p := "/" + path.Clean("/" + hdr.Name)[1:]
+		switch hdr.Typeflag {
+		case tar.TypeReg:
+		case tar.TypeDir, tar.TypeSymlink, tar.TypeLink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo, tar.TypeXGlobalHeader:
+			continue // no content of its own (a hard link's content is its target's)
+		default:
+			res.Gaps = append(res.Gaps, fmt.Sprintf("%s has the unsupported entry type %q and was not searched", p, string(hdr.Typeflag)))
 			continue
 		}
-		p := "/" + path.Clean("/" + hdr.Name)[1:]
-		head := make([]byte, 4)
+		if hdr.Size == 0 {
+			continue
+		}
+		head := make([]byte, min(4, hdr.Size))
 		if _, err := io.ReadFull(tr, head); err != nil {
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s could not be read: %v", p, err))
 			continue
 		}
 		res.Scanned++
-		switch {
-		case string(head) == "\x7fELF":
+		if string(head) == "\x7fELF" {
 			if hdr.Size > lim.MaxFileBytes {
 				res.Gaps = append(res.Gaps, fmt.Sprintf("%s (%d MiB) is larger than the %d MiB limit and was not read", p, hdr.Size>>20, lim.MaxFileBytes>>20))
 				continue
 			}
 			if spooled+hdr.Size > lim.MaxImageBytes {
-				res.Gaps = append(res.Gaps, fmt.Sprintf("%s and later files were not read: the %d MiB image limit was reached", p, lim.MaxImageBytes>>20))
-				return nil
+				res.Gaps = append(res.Gaps, fmt.Sprintf("%s and later ELF files were not read: the %d MiB image limit was reached", p, lim.MaxImageBytes>>20))
+				lim.MaxFileBytes = 0 // every later ELF file is a gap too
+				continue
 			}
 			spooled += hdr.Size
 			f, err := s.readELF(p, head, tr, hdr.Size, q)
@@ -125,24 +144,42 @@ func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q
 				continue
 			}
 			res.Files = append(res.Files, f)
-		case string(head[:2]) == "#!" || (hdr.Size <= maxLinkageScript && slices.ContainsFunc(scriptExt, func(e string) bool { return strings.HasSuffix(hdr.Name, e) })):
-			if hdr.Size > maxLinkageScript {
-				res.Gaps = append(res.Gaps, fmt.Sprintf("script %s (%d KiB) is larger than %d KiB and was not searched", p, hdr.Size>>10, maxLinkageScript>>10))
-				continue
+			continue
+		}
+		if searched+hdr.Size > maxSearched {
+			res.Gaps = append(res.Gaps, fmt.Sprintf("%s and later files were not searched: the %d MiB search limit was reached", p, maxSearched>>20))
+			searched = maxSearched // keep reporting later files compactly
+			continue
+		}
+		br := bufio.NewReader(io.MultiReader(bytes.NewReader(head), io.LimitReader(tr, hdr.Size-int64(len(head)))))
+		if len(head) >= 2 && string(head[:2]) == "#!" {
+			line, _ := br.Peek(256)
+			if in := shebangInterpreter(line); in != "" {
+				interp[in] = true
 			}
-			body, err := io.ReadAll(io.LimitReader(tr, hdr.Size-4))
-			if err != nil {
-				res.Gaps = append(res.Gaps, fmt.Sprintf("script %s could not be read: %v", p, err))
-				continue
+		}
+		found, n, err := m.scan(br)
+		searched += n
+		if err != nil {
+			res.Gaps = append(res.Gaps, fmt.Sprintf("%s could not be fully searched: %v", p, err))
+		}
+		var mentions []string
+		ffi := false
+		for _, f := range found {
+			t := original[f]
+			if isFFI[t] {
+				ffi = true
+			} else {
+				mentions = append(mentions, t)
 			}
-			body = append(head, body...)
-			if string(head[:2]) == "#!" {
-				if in := shebangInterpreter(body); in != "" {
-					interp[in] = true
-				}
-			}
-			if m := mentioned(body, q.Terms); len(m) > 0 {
-				res.Scripts = append(res.Scripts, LinkageScript{Path: p, Mentions: m})
+		}
+		if len(mentions) > 0 {
+			res.Scripts = append(res.Scripts, LinkageScript{Path: p, Mentions: mentions})
+		}
+		if ffi {
+			res.FFICount++
+			if len(res.FFIFiles) < maxFFIListed {
+				res.FFIFiles = append(res.FFIFiles, p)
 			}
 		}
 	}
