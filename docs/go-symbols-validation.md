@@ -37,16 +37,16 @@ CVEs named in the task:
 - gosu in postgres:18-alpine: NotAffected for CVE-2025-68121 (crypto/tls), -97044, -97048, -97049 and -97053; gosu links none of the listed symbols.
 - CVE-2026-97044, -97048, -97049, -97053 (stdlib net/http, mime/multipart) and CVE-2026-116591 (klauspost/compress): Affected in loki, promtail and thanos, which serve HTTP and use zstd. In alpine/k8s the verdict differs per binary (a mix of NotAffected and Affected binaries), so those stay Affected for the image.
 - CVE-2025-68121 and CVE-2026-33186 (grpc authz): Affected in promtail. In alpine/k8s Affected in at least one binary.
-- CVE-2026-37236, -97050 and -97053: not in the snapshot (-97053 is in), so no verdict from this rule for -37236 and -97050.
+- CVE-2026-37236 and CVE-2026-97050 are not in the snapshot (2026-12-16), so this rule gives them no verdict.
 
 So the rule helps most for library CVEs in a package a binary only partly links (x/net/html), for small tools without TLS or HTTP (gosu, the CLI tools in alpine/k8s), and not for stdlib net/http CVEs in HTTP servers, which stay Affected, as they should.
 
 ## Cross-check against govulncheck
 
-`govulncheck v1.11.0 -mode=binary` was run on the same 18 extracted binaries with the same database.
+`govulncheck v1.11.0 -mode=binary` was run on 18 of the extracted binaries (one duplicate skipped) with the same database. Ten of them are stripped (no `.symtab`: loki, promtail, helm, kubectl, kustomize, eksctl, vals, yq, aws-iam-authenticator, helm-cm-push).
 
 - **Stripped binaries** (most of them, built with `-s -w`): govulncheck cannot find the Go version symbol, so it falls back to "all listed symbols are present". It reports function-level findings for functions that are not in the binary (e.g. `html.Parse` in loki, whose function table has no `html.Parse`). Heimdall reads the function table directly and does not need the symbol table, so it settles these as NotAffected where govulncheck reports them. That is more precise, so it needs an independent check (below).
-- **Unstripped binaries** (kubeseal, kubeconform, krew, helm plugins): where govulncheck has real symbol data, Heimdall never says NotAffected where govulncheck reports a function; Heimdall is sometimes more conservative (it also counts whole-package advisories and inlined names).
+- **Unstripped binaries** (govulncheck has real symbol data; 8 of the 18 binaries keep `.symtab`; 5 of them have advisories in range): across them govulncheck reports 167 advisories at function level and Heimdall says Affected for 161. They agree on 155. **Heimdall said NotAffected for 0 advisories where govulncheck reports a function.** The differences: 7 where Heimdall says Unknown (the advisory has no symbol list); 5 that Heimdall's range check in this tool treats as out of range (a difference in the tool's version-range parsing, not in the rule, which takes the version from the scanner); and 6 where Heimdall says Affected because an advisory names a whole package and govulncheck reports no function.
 - Advisories with no symbol list: Heimdall says Unknown; govulncheck assumes everything is present.
 
 ## Independent check of the symbol reader
