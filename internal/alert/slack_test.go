@@ -348,10 +348,10 @@ func TestBuildPayloadMarksSuggestedNotAffected(t *testing.T) {
 			Assessment: &scanner.Assessment{Status: scanner.AssessmentUnknown, Rule: "zlib-CVE-2"}},
 	}
 	text := messageText(buildPayload(testReport(), findings, Target{}, format{}))
-	if !strings.Contains(text, "_CVE-1 likely not affected_ (pgjdbc-CVE-1)") {
+	if !strings.Contains(text, "_CVE-1 to review: the check says not affected_ (pgjdbc-CVE-1)") {
 		t.Errorf("suggested verdict missing: %q", text)
 	}
-	if strings.Count(text, "likely not affected") != 1 {
+	if strings.Count(text, "to review") != 1 {
 		t.Errorf("only the NotAffected suggestion should be marked: %q", text)
 	}
 }
@@ -375,10 +375,10 @@ func TestBuildPayloadCapsSuggestedLines(t *testing.T) {
 		})
 	}
 	text := messageText(buildPayload(testReport(), findings, Target{}, format{}))
-	if n := strings.Count(text, " likely not affected_ (r)"); n != maxCVEsPerGroup {
+	if n := strings.Count(text, " to review: the check says not affected_ (r)"); n != maxCVEsPerGroup {
 		t.Errorf("suggested lines = %d, want %d: %q", n, maxCVEsPerGroup, text)
 	}
-	if !strings.Contains(text, "_+3 more likely not affected_") {
+	if !strings.Contains(text, "_+3 more to review_") {
 		t.Errorf("missing overflow: %q", text)
 	}
 }

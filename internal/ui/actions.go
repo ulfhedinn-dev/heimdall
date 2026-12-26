@@ -45,10 +45,22 @@ func (r Row) OverrideURL(d heimdallv1alpha1.OverrideDecision) string {
 	return "/override?" + q.Encode()
 }
 
-// Offers lists the decisions an operator may take on the row's current verdict.
+// Offers lists the reviews the UI proposes for the row, in the order shown:
+// To review offers Confirm and Keep open; To fix offers Dismiss; Dismissed
+// offers Keep open. decisionAllowed is the server-side rule and is a little
+// wider (Dismiss is also accepted on a To review finding).
 func (r Row) Offers() []heimdallv1alpha1.OverrideDecision {
+	var want []heimdallv1alpha1.OverrideDecision
+	switch r.Status() {
+	case StatusToReview:
+		want = []heimdallv1alpha1.OverrideDecision{heimdallv1alpha1.OverrideAccept, heimdallv1alpha1.OverrideReject}
+	case StatusDismissed:
+		want = []heimdallv1alpha1.OverrideDecision{heimdallv1alpha1.OverrideReject}
+	default:
+		want = []heimdallv1alpha1.OverrideDecision{heimdallv1alpha1.OverrideNotAffected}
+	}
 	var out []heimdallv1alpha1.OverrideDecision
-	for _, d := range decisions {
+	for _, d := range want {
 		if decisionAllowed(d, r.Verdict) {
 			out = append(out, d)
 		}
@@ -105,14 +117,14 @@ func parseOverrideForm(v url.Values) (overrideForm, error) {
 		return f, errors.New("invalid image digest")
 	}
 	if f.Vuln == "" || len(f.Vuln) > 128 || f.Package == "" || len(f.Package) > 256 {
-		return f, errors.New("vulnerability and package are required (decisions are scoped to one package)")
+		return f, errors.New("vulnerability and package are required (a review covers one package)")
 	}
 	if !contains(decisions, f.Decision) {
-		return f, errors.New("invalid decision")
+		return f, errors.New("invalid review")
 	}
 	if f.Decision == heimdallv1alpha1.OverrideNotAffected {
 		if !oneOf(f.Justification, justifications...) {
-			return f, errors.New("an OpenVEX justification is required for NotAffected")
+			return f, errors.New("an OpenVEX justification is required to dismiss a finding")
 		}
 	} else {
 		f.Justification = ""
@@ -135,7 +147,7 @@ func parseOverrideForm(v url.Values) (overrideForm, error) {
 	// Hiding a finding must be temporary: only Reject (which keeps it visible)
 	// may be open-ended.
 	if f.ExpiresInDays == 0 && f.Decision != heimdallv1alpha1.OverrideReject {
-		return f, errors.New("an expiry is required when a decision retires a finding")
+		return f, errors.New("an expiry is required when a review dismisses a finding")
 	}
 	return f, nil
 }
@@ -185,15 +197,28 @@ func (s *Server) renderForm(w http.ResponseWriter, m Model, f overrideForm, id I
 		return
 	}
 	if !decisionAllowedAll(f.Decision, rows) {
-		http.Error(w, fmt.Sprintf("decision %s does not apply to a finding that is %s", f.Decision, rows[0].Verdict), http.StatusConflict)
+		http.Error(w, fmt.Sprintf("%s does not apply to a finding that is %s", f.Decision.Label(), strings.ToLower(rows[0].StatusLabel())), http.StatusConflict)
 		return
 	}
 	w.WriteHeader(status)
 	render(w, "override", map[string]any{
-		"Title": "Decide: " + f.Vuln, "F": f, "Rows": rows, "Image": v.Inv.Spec.ImageRef, "Actor": id.String(),
+		"Title": f.Decision.Label() + ": " + f.Vuln, "F": f, "Label": f.Decision.Label(), "Effect": reviewEffect(f.Decision), "Rows": rows, "Image": v.Inv.Spec.ImageRef, "Actor": id.String(),
 		"CSRF": s.Actions.CSRF.Token(id), "Error": msg, "Justifications": justifications, "MaxDays": maxExpiryDays,
 		"NeedsExpiry": f.Decision != heimdallv1alpha1.OverrideReject, "NeedsJustification": f.Decision == heimdallv1alpha1.OverrideNotAffected,
 	})
+}
+
+// reviewEffect says what a review does, for the form.
+func reviewEffect(d heimdallv1alpha1.OverrideDecision) string {
+	switch d {
+	case heimdallv1alpha1.OverrideAccept:
+		return "You agree with the check: the finding is dismissed (left out of alerts and counts) until the review expires."
+	case heimdallv1alpha1.OverrideReject:
+		return "You overrule the check: the finding stays To fix, whatever the check says, until the review expires."
+	case heimdallv1alpha1.OverrideNotAffected:
+		return "You mark the finding not affected yourself: it is dismissed (left out of alerts and counts) until the review expires."
+	}
+	return ""
 }
 
 func decisionAllowedAll(d heimdallv1alpha1.OverrideDecision, rows []Row) bool {
@@ -246,7 +271,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !decisionAllowedAll(f.Decision, rows) {
-		s.reshow(w, r, id, f, fmt.Sprintf("decision %s no longer applies: the finding is now %s", f.Decision, rows[0].Verdict), http.StatusConflict)
+		s.reshow(w, r, id, f, fmt.Sprintf("%s no longer applies: the finding is now %s", f.Decision.Label(), strings.ToLower(rows[0].StatusLabel())), http.StatusConflict)
 		return
 	}
 	o := &heimdallv1alpha1.VerdictOverride{
@@ -263,11 +288,11 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := a.Writer.Create(r.Context(), o); err != nil {
 		a.log().Error("create VerdictOverride", "err", err, "actor", id.String())
-		http.Error(w, "could not record the decision", http.StatusInternalServerError)
+		http.Error(w, "could not record the review", http.StatusInternalServerError)
 		return
 	}
 	a.audit(r.Context(), o)
-	http.Redirect(w, r, "/overrides", http.StatusSeeOther)
+	http.Redirect(w, r, "/review-log", http.StatusSeeOther)
 }
 
 func (s *Server) reshow(w http.ResponseWriter, r *http.Request, id Identity, f overrideForm, msg string, status int) {
@@ -296,7 +321,7 @@ func (a *Actions) deny(r *http.Request, id Identity, err error) {
 // audit writes the log line and the Kubernetes Event; the VerdictOverride
 // itself (actor, reason, expiry, creation time) is the durable record.
 func (a *Actions) audit(_ context.Context, o *heimdallv1alpha1.VerdictOverride) {
-	msg := fmt.Sprintf("%s decided %s for %s in %s (%s)", o.Spec.Actor, o.Spec.Decision, o.Spec.VulnID, o.Spec.PackageName, o.Spec.ImageDigest)
+	msg := fmt.Sprintf("%s reviewed %s in %s (%s): %s", o.Spec.Actor, o.Spec.VulnID, o.Spec.PackageName, o.Spec.ImageDigest, o.Spec.Decision.Label())
 	a.log().Info("verdict override created", "name", o.Name, "actor", o.Spec.Actor, "decision", o.Spec.Decision,
 		"digest", o.Spec.ImageDigest, "vuln", o.Spec.VulnID, "package", o.Spec.PackageName)
 	if a.Recorder != nil {
@@ -304,7 +329,7 @@ func (a *Actions) audit(_ context.Context, o *heimdallv1alpha1.VerdictOverride) 
 	}
 }
 
-func (s *Server) overrides(w http.ResponseWriter, r *http.Request) {
+func (s *Server) reviewLog(w http.ResponseWriter, r *http.Request) {
 	if s.Ready != nil && !s.Ready() {
 		http.Error(w, "cache not synced", http.StatusServiceUnavailable)
 		return
@@ -347,5 +372,5 @@ func (s *Server) overrides(w http.ResponseWriter, r *http.Request) {
 	if len(rows) > rowLimit {
 		rows = rows[:rowLimit]
 	}
-	render(w, "overrides", map[string]any{"Title": "Operator decisions", "Rows": rows})
+	render(w, "reviewlog", map[string]any{"Title": "Review log", "Rows": rows})
 }

@@ -208,11 +208,11 @@ func TestDigestSendPostsOrSkips(t *testing.T) {
 	}
 	msg := p.Text + "\n" + strings.Join(all, "\n")
 	for _, want := range []string{
-		"1 overdue, 1 due soon, 1 likely not affected",
+		"1 overdue, 1 due soon, 1 to review",
 		"*Overdue*", "CVE-OVERDUE", "*Overdue by 3 days*",
 		"*Due soon*", "CVE-DUE", "Fix by Dec 25",
-		"*New, likely not affected* in the last day", "CVE-SUG likely not affected",
-		"Open on images in use: 3 fixable, 1 no fix yet, 1 likely not affected, across 1 image.",
+		"*New to review* in the last day", "CVE-SUG to review: the check says not affected",
+		"Open on images in use: 3 fixable, 1 no fix yet, 1 to review, across 1 image.",
 		"Deployment `web/app`",
 	} {
 		if !strings.Contains(msg, want) {

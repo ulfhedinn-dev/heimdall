@@ -76,7 +76,7 @@ func (e pageEnv) get(path string, authed bool) *httptest.ResponseRecorder {
 
 func TestPagesRequireAuth(t *testing.T) {
 	e := newPageEnv(t)
-	for _, p := range []string{"/", "/vulnerabilities", "/verdicts", "/images/" + digest("a"), "/static/app.css"} {
+	for _, p := range []string{"/", "/vulnerabilities", "/to-review", "/review-log", "/images/" + digest("a"), "/static/app.css"} {
 		if w := e.get(p, false); w.Code != http.StatusUnauthorized {
 			t.Errorf("%s unauthenticated = %d", p, w.Code)
 		}
@@ -88,7 +88,7 @@ func TestPagesRequireAuth(t *testing.T) {
 
 func TestPagesEscapeUntrustedText(t *testing.T) {
 	e := newPageEnv(t)
-	for _, p := range []string{"/vulnerabilities", "/verdicts", "/images/" + digest("a")} {
+	for _, p := range []string{"/vulnerabilities", "/to-review?tab=inconclusive", "/images/" + digest("a")} {
 		body := e.get(p, true).Body.String()
 		if strings.Contains(body, xss) || strings.Contains(body, "javascript:") {
 			t.Errorf("%s contains unescaped untrusted text", p)
@@ -97,7 +97,7 @@ func TestPagesEscapeUntrustedText(t *testing.T) {
 			t.Errorf("%s: escaped evidence/title missing", p)
 		}
 	}
-	if body := e.get("/vulnerabilities", true).Body.String(); !strings.Contains(body, `href="https://example.com/CVE-3"`) {
+	if body := e.get("/to-review", true).Body.String(); !strings.Contains(body, `href="https://example.com/CVE-3"`) {
 		t.Error("https reference link missing")
 	}
 	w := e.get("/", true)
@@ -120,15 +120,28 @@ func TestOpenVulnerabilitiesFilters(t *testing.T) {
 			}
 		}
 	}
-	// Retired CVE-2 is never open.
-	has(e.get("/vulnerabilities", true).Body.String(), "CVE-1", "CVE-3", "CVE-4", "CVE-5")
-	has(e.get("/vulnerabilities?severity=high", true).Body.String(), "CVE-3", "CVE-5")
-	has(e.get("/vulnerabilities?fixable=yes", true).Body.String(), "CVE-1", "CVE-3")
+	// The page lists To fix: CVE-2 is dismissed, CVE-3 is to review.
+	// Inconclusive CVE-4 stays To fix.
+	has(e.get("/vulnerabilities", true).Body.String(), "CVE-1", "CVE-4", "CVE-5")
+	has(e.get("/vulnerabilities?status=open", true).Body.String(), "CVE-1", "CVE-3", "CVE-4", "CVE-5")
+	has(e.get("/vulnerabilities?status=to-review", true).Body.String(), "CVE-3")
+	has(e.get("/vulnerabilities?verdict=suggested", true).Body.String(), "CVE-3") // old links
+	has(e.get("/vulnerabilities?status=open&severity=high", true).Body.String(), "CVE-3", "CVE-5")
+	has(e.get("/vulnerabilities?fixable=yes", true).Body.String(), "CVE-1")
 	has(e.get("/vulnerabilities?fixable=no", true).Body.String(), "CVE-4", "CVE-5")
-	has(e.get("/vulnerabilities?sla=breached", true).Body.String(), "CVE-1", "CVE-3", "CVE-4")
+	has(e.get("/vulnerabilities?status=open&sla=breached", true).Body.String(), "CVE-1", "CVE-3", "CVE-4")
 	has(e.get("/vulnerabilities?state=Idle", true).Body.String(), "CVE-5")
 	has(e.get("/vulnerabilities?severity=CRITICAL&state=Idle", true).Body.String())
-	if body := e.get("/vulnerabilities?group=namespace", true).Body.String(); !strings.Contains(body, "<h2>prod (3)</h2>") || !strings.Contains(body, "<h2>batch (1)</h2>") {
+	// Grouped by fix by default: upgrades first, then no fix yet.
+	body := e.get("/vulnerabilities", true).Body.String()
+	up, nofix := strings.Index(body, "<h2>Upgrade pkg 1.0 → 1.1 (1)</h2>"), strings.Index(body, "<h2>No fix yet: pkg 1.0 (2)</h2>")
+	if up < 0 || nofix < up || !strings.Contains(body, "CRITICAL · 1 vulnerability on 1 image") {
+		t.Errorf("fix grouping: %s", body)
+	}
+	if body := e.get("/vulnerabilities?group=none", true).Body.String(); strings.Contains(body, "<h2>") {
+		t.Error("group=none still groups")
+	}
+	if body := e.get("/vulnerabilities?status=open&group=namespace", true).Body.String(); !strings.Contains(body, "<h2>prod (3)</h2>") || !strings.Contains(body, "<h2>batch (1)</h2>") {
 		t.Errorf("namespace grouping: %s", body)
 	}
 	for _, g := range []string{"image", "workload"} {
@@ -136,29 +149,41 @@ func TestOpenVulnerabilitiesFilters(t *testing.T) {
 			t.Errorf("group %s = %d", g, w.Code)
 		}
 	}
-	for _, bad := range []string{"severity=bogus", "fixable=maybe", "state=x", "group=<x>", "sla=1"} {
+	for _, bad := range []string{"severity=bogus", "fixable=maybe", "state=x", "group=<x>", "sla=1", "status=x", "status=dismissed"} {
 		if w := e.get("/vulnerabilities?"+bad, true); w.Code != http.StatusBadRequest {
 			t.Errorf("%s = %d, want 400", bad, w.Code)
 		}
 	}
 }
 
-func TestVerdictsAndImageDetail(t *testing.T) {
+func TestToReviewAndImageDetail(t *testing.T) {
 	e := newPageEnv(t)
-	body := e.get("/verdicts", true).Body.String()
-	for _, want := range []string{"retired-evidence", "suggested-evidence", "vulnerable_code_not_present", "blocked: ", "Unknown (1)", "Suggested (1)", "Retired (1)"} {
+	body := e.get("/to-review", true).Body.String()
+	for _, want := range []string{"suggested-evidence", "<b>To review (1)</b>", "Inconclusive (1)", "Dismissed (1)", "Not affected", "check r2"} {
 		if !strings.Contains(body, want) {
-			t.Errorf("verdicts missing %q", want)
+			t.Errorf("to-review missing %q", want)
 		}
 	}
-	if strings.Contains(body, "CVE-1<") || strings.Contains(body, "CVE-5") {
-		t.Error("verdicts lists findings with no verdict")
+	if strings.Contains(body, "retired-evidence") || strings.Contains(body, "blocked: ") || strings.Contains(body, "CVE-1<") || strings.Contains(body, "CVE-5") {
+		t.Error("to-review tab lists findings that are not to review")
 	}
-	if b := e.get("/verdicts?kind=unknown", true).Body.String(); strings.Contains(b, "suggested-evidence") || !strings.Contains(b, "blocked: ") {
-		t.Error("kind filter wrong")
+	if b := e.get("/to-review?tab=inconclusive", true).Body.String(); strings.Contains(b, "suggested-evidence") || !strings.Contains(b, "blocked: ") || !strings.Contains(b, "Inconclusive</span>") {
+		t.Error("inconclusive tab wrong")
 	}
-	if w := e.get("/verdicts?kind=x", true); w.Code != 400 {
-		t.Errorf("bad kind = %d", w.Code)
+	if b := e.get("/to-review?tab=dismissed", true).Body.String(); !strings.Contains(b, "retired-evidence") || !strings.Contains(b, "vulnerable_code_not_present") || !strings.Contains(b, "Dismissed by the check") {
+		t.Error("dismissed tab wrong")
+	}
+	if w := e.get("/to-review?tab=x", true); w.Code != 400 {
+		t.Errorf("bad tab = %d", w.Code)
+	}
+	// Old page names redirect to the new ones.
+	for old, want := range map[string]string{
+		"/verdicts": "/to-review", "/verdicts?kind=unknown": "/to-review?tab=inconclusive",
+		"/verdicts?kind=retired": "/to-review?tab=dismissed", "/verdicts?kind=suggested": "/to-review", "/overrides": "/review-log",
+	} {
+		if w := e.get(old, true); w.Code != http.StatusMovedPermanently || w.Header().Get("Location") != want {
+			t.Errorf("%s -> %d %s, want %s", old, w.Code, w.Header().Get("Location"), want)
+		}
 	}
 	img := e.get("/images/"+digest("a"), true).Body.String()
 	for _, want := range []string{"reg/app:1", "prod/Deployment/web", "CVE-2", "retired-evidence", "breached"} {
@@ -172,8 +197,10 @@ func TestVerdictsAndImageDetail(t *testing.T) {
 		}
 	}
 	ov := e.get("/", true).Body.String()
-	if !strings.Contains(ov, "reg/app:1") || !strings.Contains(ov, "eliminated") {
-		t.Error("overview incomplete")
+	for _, want := range []string{"reg/app:1", "What to do now", "<b>1</b>to review", "<b>3</b>to fix", "<b>1</b>dismissed", "<td>Upgrade pkg 1.0 → 1.1</td>"} {
+		if !strings.Contains(ov, want) {
+			t.Errorf("overview missing %q", want)
+		}
 	}
 }
 

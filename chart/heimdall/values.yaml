@@ -108,7 +108,7 @@ slack:
     quiet: 2m
     maxWait: 10m
   # Daily digest: overdue and due-soon fixes, plus new findings that are not
-  # alerted immediately (likely not affected, or on stale images). Skipped
+  # alerted immediately (to review, or on stale images). Skipped
   # when there is nothing to report. time: HH:MM, or "off".
   digest:
     time: "08:00"

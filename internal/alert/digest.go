@@ -80,7 +80,7 @@ func buildDigestPayload(d Digest, f format) slackPayload {
 	}{
 		{count(d.Overdue), "overdue"},
 		{count(d.DueSoon), "due soon"},
-		{count(d.LikelyNotAffected), "likely not affected"},
+		{count(d.LikelyNotAffected), "to review"},
 		{count(d.Stale), "on stale images"},
 	} {
 		if p.n > 0 {
@@ -91,7 +91,7 @@ func buildDigestPayload(d Digest, f format) slackPayload {
 	text := title + ": " + strings.Join(parts, ", ")
 	open := fmt.Sprintf("%d fixable, %d no fix yet", d.OpenFixable, d.OpenNoFix)
 	if d.OpenLikelyNotAffected > 0 {
-		open += fmt.Sprintf(", %d likely not affected", d.OpenLikelyNotAffected)
+		open += fmt.Sprintf(", %d to review", d.OpenLikelyNotAffected)
 	}
 	head := fmt.Sprintf("*%s* · %s\nOpen on images in use: %s, across %d %s.",
 		title, strings.Join(parts, ", "), open, d.Images, plural(d.Images, "image", "images"))
@@ -107,7 +107,7 @@ func buildDigestPayload(d Digest, f format) slackPayload {
 	}{
 		{":rotating_light: *Overdue*: past the fix deadline", d.Overdue},
 		{":hourglass_flowing_sand: *Due soon*", d.DueSoon},
-		{"*New, likely not affected* " + window + ": check the verdict in Heimdall", d.LikelyNotAffected},
+		{"*New to review* " + window + ": the check says not affected. Confirm it or keep the finding open in Heimdall", d.LikelyNotAffected},
 		{"*New on stale images* " + window + ": not in use, but still exposed if they run again", d.Stale},
 	} {
 		if len(sec.imgs) == 0 {
@@ -137,7 +137,11 @@ func buildDigestPayload(d Digest, f format) slackPayload {
 		blocks = append(blocks, section(strings.Join(lines, "\n\n")))
 	}
 	if u := uiPageURL(f.UIBaseURL, "/vulnerabilities"); u != "" {
-		blocks = append(blocks, contextBlock(link(u, "Open vulnerabilities in Heimdall")))
+		links := link(u, "To fix in Heimdall")
+		if len(d.LikelyNotAffected) > 0 || d.OpenLikelyNotAffected > 0 {
+			links += " · " + link(uiPageURL(f.UIBaseURL, "/to-review"), "To review")
+		}
+		blocks = append(blocks, contextBlock(links))
 	}
 	return slackPayload{Channel: f.Channel, Username: f.Username, IconEmoji: f.IconEmoji, Text: text, Blocks: blocks}
 }

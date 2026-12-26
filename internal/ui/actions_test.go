@@ -115,7 +115,7 @@ func TestAcceptCreatesOverrideWithVerifiedActor(t *testing.T) {
 	e := newActEnv(t)
 	f := submitForm(t, e, "CVE-3", "Accept", url.Values{"actor": {"mallory@evil.test"}})
 	w := e.post(f, nil)
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/overrides" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/review-log" {
 		t.Fatalf("submit = %d %s", w.Code, w.Body.String())
 	}
 	items := e.list(t)
@@ -141,9 +141,9 @@ func TestAcceptCreatesOverrideWithVerifiedActor(t *testing.T) {
 	default:
 		t.Error("no audit event")
 	}
-	// The decisions page shows it, with its expiry.
-	body := e.get("/overrides", true).Body.String()
-	if !strings.Contains(body, "CVE-3") || !strings.Contains(body, id.Subject) || !strings.Contains(body, "(in 720h0m0s)") {
+	// The review log shows it, with its expiry, in the new words.
+	body := e.get("/review-log", true).Body.String()
+	if !strings.Contains(body, "CVE-3") || !strings.Contains(body, id.Subject) || !strings.Contains(body, "(in 720h0m0s)") || !strings.Contains(body, "<td>Confirm</td>") {
 		t.Errorf("overrides page: %s", body)
 	}
 }
@@ -293,11 +293,26 @@ func TestGetCannotWriteAndReadOnlyWithoutActions(t *testing.T) {
 
 func TestRowsOfferOnlyApplicableDecisions(t *testing.T) {
 	e := newActEnv(t)
-	body := e.get("/verdicts", true).Body.String()
-	for _, d := range []string{"decision=Accept", "decision=Reject"} {
+	// To review offers Confirm and Keep open, and nothing else.
+	body := e.get("/to-review", true).Body.String()
+	for _, d := range []string{"decision=Accept", "decision=Reject", ">Confirm</a>", ">Keep open</a>"} {
 		if !strings.Contains(body, d) {
-			t.Errorf("verdicts page lacks %s link", d)
+			t.Errorf("to-review page lacks %s", d)
 		}
+	}
+	if strings.Contains(body, "decision=NotAffected") {
+		t.Error("to-review page offers Dismiss next to Confirm")
+	}
+	// To fix offers Dismiss only; Dismissed offers Keep open only.
+	if b := e.get("/vulnerabilities", true).Body.String(); !strings.Contains(b, ">Dismiss</a>") || strings.Contains(b, "decision=Accept") || strings.Contains(b, "decision=Reject") {
+		t.Error("to-fix page offers the wrong reviews")
+	}
+	if b := e.get("/to-review?tab=dismissed", true).Body.String(); !strings.Contains(b, ">Keep open</a>") || strings.Contains(b, "decision=Accept") || strings.Contains(b, "decision=NotAffected") {
+		t.Error("dismissed tab offers the wrong reviews")
+	}
+	// The form names the review and what it does.
+	if b := e.get("/override?"+target("CVE-3", "Reject").Encode(), true).Body.String(); !strings.Contains(b, "<b>Keep open</b>: You overrule the check") || !strings.Contains(b, `<button type="submit">Keep open</button>`) {
+		t.Errorf("form does not explain the review: %s", b)
 	}
 	if strings.Contains(e.get("/override?"+target("CVE-1", "Accept").Encode(), true).Body.String(), "csrf") {
 		t.Error("form rendered for an Accept on a non-suggested finding")
@@ -312,7 +327,7 @@ func TestFormEscapesAndShowsExpiredOverrides(t *testing.T) {
 		Spec: heimdallv1alpha1.VerdictOverrideSpec{ImageDigest: digest("a"), VulnID: "CVE-1", Decision: "NotAffected", Justification: "component_not_present",
 			Reason: xss, Actor: "x", ExpiresAt: &past},
 	})
-	body := e.get("/overrides", true).Body.String()
+	body := e.get("/review-log", true).Body.String()
 	if strings.Contains(body, xss) || !strings.Contains(body, "<b>expired</b>") {
 		t.Errorf("overrides page: %s", body)
 	}

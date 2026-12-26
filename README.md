@@ -16,7 +16,7 @@ It is built for small clusters (it runs on Raspberry Pi): scans run one at a tim
 - **Pod watcher**: watches every `Pod` cluster-wide (regular, init, sidecar and ephemeral containers) and takes each container's image **digest** from the pod status. Containers whose image hasn't been pulled yet are picked up once they have a digest.
 - **Inventory**: keeps one cluster-scoped `ImageInventory` per unique digest, listing every pod that uses it. The record tracks `firstSeen` and `lastSeen` and the workload the image ran in. When the last pod is deleted the image is not dropped: it becomes **Idle** and keeps being scanned, because periodic workloads (CronJobs, batch runners, schedulers) vanish between runs but stay exposed. See [Idle and stale images](#idle-and-stale-images).
 - **Scanner**: runs the Trivy library **in-process** (no `trivy` binary, no `exec`) against the registry, scanning OS packages and language dependencies. The result is one `VulnerabilityReport` per digest. For multi-arch images, the variant matching the operator's own architecture is scanned. Each digest is rescanned on an interval (default hourly), so new CVEs in the Trivy DB show up without a redeploy.
-- **Alerts**: posts findings at or above a minimum severity (default HIGH) to a Slack incoming webhook. Only findings that weren't in the digest's previous report are sent. That state lives in the `VulnerabilityReport`, so restarts and rescans don't repeat old alerts. Image upgrades don't repeat them either: when a new digest of the same repository appears in the same workload (the same Deployment, CronJob, …, or a shared namespace when the owner is unknown), findings already announced for the earlier digest are carried over. They aren't announced again and keep their first detection, so an upgrade that doesn't fix a CVE doesn't restart its SLA. Only findings the upgrade introduced are alerted. Each message leads with what to do: findings are grouped by the package bump that fixes them (`Bump openssl 3.0.13 → 3.0.15 · fixes CVE-…`), with the SLA deadline (`Fix by Dec 30`, or `Overdue by 3 days`). Findings without a fix follow as `No fix yet`. The header names the workloads running the image and its state (Active, Idle, Stale). Alerts are batched: findings from all images scanned close together go out as one message, sent once no new image has been queued for `slack.batch.quiet` (default 2m) and at most `slack.batch.maxWait` (default 10m) after the first. In that message, a package bump that fixes the same CVEs in several images is one line naming those images. A failed post is retried with backoff; a report stays marked `alert-pending` until Slack accepts the message, so a restart re-announces anything undelivered. Findings that a false-positive rule suggests are *likely not affected*, and findings on Stale images (not in use), aren't alerted immediately; they go to the **daily digest**. The digest is posted at `slack.digest.time` (default 08:00, `slack.digest.timezone`, default UTC) and lists fixes that are **overdue** or **due within 48 hours**, plus the likely-not-affected and stale-image findings first seen in the last day, with totals. Likely-not-affected findings are listed once, when new, and counted in the totals until their verdict is settled; they are never listed as overdue. The digest isn't posted when those sections are empty. Heimdall records the last digest in a Lease (`heimdall-digest` in its namespace): the "new" sections cover everything since then, a digest missed while Heimdall was down is sent when it starts again, and a restart or leader change never sends the same day's digest twice. A failed post is retried once; after that, the next digest covers both days. With `slack.uiBaseUrl` set, the image and "+N more" link to its page in the [operator UI](docs/ui-views.md); CVE ids link to their advisory.
+- **Alerts**: posts findings at or above a minimum severity (default HIGH) to a Slack incoming webhook. Only findings that weren't in the digest's previous report are sent. That state lives in the `VulnerabilityReport`, so restarts and rescans don't repeat old alerts. Image upgrades don't repeat them either: when a new digest of the same repository appears in the same workload (the same Deployment, CronJob, …, or a shared namespace when the owner is unknown), findings already announced for the earlier digest are carried over. They aren't announced again and keep their first detection, so an upgrade that doesn't fix a CVE doesn't restart its SLA. Only findings the upgrade introduced are alerted. Each message leads with what to do: findings are grouped by the package bump that fixes them (`Bump openssl 3.0.13 → 3.0.15 · fixes CVE-…`), with the SLA deadline (`Fix by Dec 30`, or `Overdue by 3 days`). Findings without a fix follow as `No fix yet`. The header names the workloads running the image and its state (Active, Idle, Stale). Alerts are batched: findings from all images scanned close together go out as one message, sent once no new image has been queued for `slack.batch.quiet` (default 2m) and at most `slack.batch.maxWait` (default 10m) after the first. In that message, a package bump that fixes the same CVEs in several images is one line naming those images. A failed post is retried with backoff; a report stays marked `alert-pending` until Slack accepts the message, so a restart re-announces anything undelivered. Findings **to review** (a false-positive check says *not affected* and is waiting for a person to confirm it), and findings on Stale images (not in use), aren't alerted immediately; they go to the **daily digest**. The digest is posted at `slack.digest.time` (default 08:00, `slack.digest.timezone`, default UTC) and lists fixes that are **overdue** or **due within 48 hours**, plus the to-review and stale-image findings first seen in the last day, with totals. To-review findings are listed once, when new, and counted in the totals until a review settles them; they are never listed as overdue. The digest isn't posted when those sections are empty. Heimdall records the last digest in a Lease (`heimdall-digest` in its namespace): the "new" sections cover everything since then, a digest missed while Heimdall was down is sent when it starts again, and a restart or leader change never sends the same day's digest twice. A failed post is retried once; after that, the next digest covers both days. With `slack.uiBaseUrl` set, the image and "+N more" link to its page in the [operator UI](docs/ui-views.md); CVE ids link to their advisory.
 - **Metrics**: Prometheus metrics on `:8080/metrics` (see [Metrics](#metrics)).
 - **Registry credentials**: images are pulled anonymously unless credentials are found:
   - the pod's `imagePullSecrets` (`kubernetes.io/dockerconfigjson` and `kubernetes.io/dockercfg`), read on demand
@@ -179,13 +179,15 @@ Notes: an override must be between 1h and 3650d (or `never`); anything else is i
 
 ## False positives
 
-Scanners report every image that ships a vulnerable library version, whether or not the application can reach the vulnerable code. Heimdall's aim is to **retire findings that provably don't apply**, so the ones left are worth acting on.
+Scanners report every image that ships a vulnerable library version, whether or not the application can reach the vulnerable code. Heimdall's aim is to **dismiss findings that provably don't apply**, so the ones left are worth acting on.
 
-A false-positive rule describes the configuration a CVE needs. After each scan, Heimdall looks for that configuration and records a verdict on the finding, with its evidence:
+Words used here (see [docs/terminology.md](docs/terminology.md)): every finding has one **status** that says what to do (**To fix**, **To review**, **Dismissed**). A **check** is Heimdall's automatic test; a **review** is a person's call (**Confirm**, **Dismiss**, **Keep open**). The CRD fields keep their older names (`assessment`, `VerdictOverride`, `Accept`/`Reject`/`NotAffected`).
 
-- **NotAffected**: no trace of the vulnerable configuration anywhere Heimdall can see. OpenVEX justification included.
-- **Affected**: the configuration is referenced somewhere, so it can't be ruled out. This is the scanner's normal verdict.
-- **Unknown**: some of the evidence could not be inspected. For example:
+A check (false-positive rule) describes the configuration a CVE needs. After each scan, Heimdall looks for that configuration and records the check result on the finding (`assessment`), with its evidence:
+
+- **Not affected** (`NotAffected`): no trace of the vulnerable configuration anywhere Heimdall can see. OpenVEX justification included.
+- **Affected**: the configuration is referenced somewhere, so it can't be ruled out. This is the scanner's normal result.
+- **Inconclusive** (`Unknown`): some of the evidence could not be inspected. For example:
   - the container reads a Secret and Secret inspection is off;
   - it mounts a PVC, hostPath, NFS, CSI or Vault-injected volume, or an emptyDir that another container (e.g. an init container) also mounts;
   - it uses a config service (Spring Cloud Config, Kubernetes, Consul or Vault);
@@ -203,23 +205,23 @@ Where it looks:
 
 It does not see values assembled at runtime (string building, reflection), configuration fetched from services it doesn't detect, or server-side settings.
 
-**Go symbol reachability** (rule `go-symbols`, flag `--false-positive-go-symbols`, on by default; the verdict only suggests unless the mode or `--false-positive-auto-rules` applies it). For a Go CVE in the standard library or a module, Heimdall reads every executable ELF file in the image (one at a time, spooled to a temp file and deleted), takes the Go version and modules from its build info and the function names linked into it from `.gopclntab`, and compares them with the symbols the [Go vulnerability database](https://vuln.go.dev) names for that CVE. The database is an embedded snapshot (`internal/govulndb`, regenerated with `go run ./hack/govulndb`), so there is no extra network access. It works like `govulncheck -mode=binary`, with no call graph:
+**Go symbol reachability** (rule `go-symbols`, flag `--false-positive-go-symbols`, on by default; a *not affected* result goes to review unless the mode or `--false-positive-auto-rules` applies it). For a Go CVE in the standard library or a module, Heimdall reads every executable ELF file in the image (one at a time, spooled to a temp file and deleted), takes the Go version and modules from its build info and the function names linked into it from `.gopclntab`, and compares them with the symbols the [Go vulnerability database](https://vuln.go.dev) names for that CVE. The database is an embedded snapshot (`internal/govulndb`, regenerated with `go run ./hack/govulndb`), so there is no extra network access. It works like `govulncheck -mode=binary`, with no call graph:
 
-- **NotAffected**: at least one executable was built with the vulnerable version, every such executable was read, and none links any listed symbol. The evidence lists each executable and how many symbols were checked.
+- **Not affected**: at least one executable was built with the vulnerable version, every such executable was read, and none links any listed symbol. The evidence lists each executable and how many symbols were checked.
 - **Affected**: any listed symbol (or any function of a package the advisory names whole) is linked in any executable built with the vulnerable version.
-- **Unknown**: the advisory has no symbol list; an executable could not be read, has no readable build info but Go function tables, or has names that look obfuscated; an executable is over `--false-positive-go-max-binary-mib` (256) or the image over `--false-positive-go-max-image-mib` (1024); no executable carries the version; a pod runs on a platform other than the scanned one; or no pod is running. A CVE the snapshot doesn't know gets no verdict.
+- **Inconclusive**: the advisory has no symbol list; an executable could not be read, has no readable build info but Go function tables, or has names that look obfuscated; an executable is over `--false-positive-go-max-binary-mib` (256) or the image over `--false-positive-go-max-image-mib` (1024); no executable carries the version; a pod runs on a platform other than the scanned one; or no pod is running. A CVE the snapshot doesn't know gets no check.
 
 Not covered: code loaded through plugins or reflection, cgo, functions inlined and optimised away entirely, other languages in the image.
 
 **Modes** (`falsePositives.mode`, flag `--false-positive-mode`):
 
-| Mode | NotAffected verdict |
+| Mode | A *not affected* check result |
 | --- | --- |
-| `suggest` (default) | The finding is still counted, but not alerted immediately: it is listed as _likely not affected_ in the daily digest. If the suggestion is withdrawn, it is alerted. |
-| `auto` | The finding is **retired**. It stays in the `VulnerabilityReport` with its verdict, but it is not alerted, not counted per severity or in `heimdall_image_vulnerabilities`, and not subject to the SLA. |
-| `off` | Rules don't run. |
+| `suggest` (default) | The finding is **To review**: still counted, but not alerted immediately; it is listed in the daily digest and on the UI's To review page, where a person can Confirm it or Keep it open. If the check later finds it affected, it is alerted. |
+| `auto` | The finding is **Dismissed**. It stays in the `VulnerabilityReport` with its evidence, but it is not alerted, not counted per severity or in `heimdall_image_vulnerabilities`, and not subject to the SLA. |
+| `off` | Checks don't run. |
 
-In suggest mode, `falsePositives.autoRules` (rule IDs) and `falsePositives.autoNamespaces` apply verdicts for those rules, or for images whose pods all run in those namespaces. If a retired finding later becomes Affected or Unknown (new config, new pod), it is alerted as new.
+In suggest mode, `falsePositives.autoRules` (rule IDs) and `falsePositives.autoNamespaces` dismiss findings directly for those rules, or for images whose pods all run in those namespaces. If a dismissed finding later becomes Affected or Inconclusive (new config, new pod), it is alerted as new.
 
 ```console
 $ kubectl get vulnreport report-1f0c… -o jsonpath='{.spec.findings[?(@.vulnID=="CVE-2026-134842")].assessment}'
@@ -230,12 +232,12 @@ $ kubectl get vulnreport report-1f0c… -o jsonpath='{.spec.findings[?(@.vulnID=
              "pods: command, args, env and 2 ConfigMap(s) of web/api-7d9/api; 1 Secret(s) searched", "not covered: …"]}
 ```
 
-Rules shipped:
+Checks shipped:
 
 | Rule | CVE | Rules out |
 | --- | --- | --- |
 | `pgjdbc-CVE-2026-134842` | CVE-2026-134842, `org.postgresql:postgresql` < 42.7.15 (SQL injection) | `preferQueryMode=simple`: no `preferQueryMode` / `PREFER_QUERY_MODE` in the application's files, classes or pod config |
-| `platform-CVE-2026-31789` | CVE-2026-31789, OpenSSL (`libcrypto3`, `libssl3`, `libssl3t64`, `openssl`): heap overflow on 32-bit platforms only | every node a pod runs on reports a 64-bit architecture, the image resolved for that node's platform (not the index) has a 64-bit config architecture, and every `libcrypto.so*`/`libssl.so*` in it is ELFCLASS64. Any 32-bit signal (an armhf image on an arm64 node) is Affected; an unresolved node, platform or library is Unknown |
+| `platform-CVE-2026-31789` | CVE-2026-31789, OpenSSL (`libcrypto3`, `libssl3`, `libssl3t64`, `openssl`): heap overflow on 32-bit platforms only | every node a pod runs on reports a 64-bit architecture, the image resolved for that node's platform (not the index) has a 64-bit config architecture, and every `libcrypto.so*`/`libssl.so*` in it is ELFCLASS64. Any 32-bit signal (an armhf image on an arm64 node) is Affected; an unresolved node, platform or library is Inconclusive |
 | `platform-CVE-2026-39836` | CVE-2026-39836, Go `stdlib` `net`: panic on a NUL byte on Windows only | every node and the image resolved for its platform are the same, non-Windows OS |
 
 Platform rules read each pod's Node (`nodes: get`, on demand) and need the image for the node's platform in the registry. The affected platforms are a reviewed table in `internal/evidence/platform.go`, each entry with its advisory link.
@@ -257,8 +259,8 @@ Besides the standard controller-runtime metrics:
 | `heimdall_scan_duration_seconds` | histogram | |
 | `heimdall_alerts_total` | counter | `result` = `sent` \| `error` |
 | `heimdall_digest_total` | counter | `result` = `sent` \| `skipped` \| `error`: daily digest runs |
-| `heimdall_image_vulnerabilities` | gauge | `inventory`, `image`, `severity` (findings retired as not affected are left out) |
-| `heimdall_image_findings_not_affected` | gauge | `inventory`, `image`, `applied` = `true` (retired) \| `false` (suggested only) |
+| `heimdall_image_vulnerabilities` | gauge | `inventory`, `image`, `severity` (dismissed findings are left out) |
+| `heimdall_image_findings_not_affected` | gauge | `inventory`, `image`, `applied` = `true` (dismissed) \| `false` (to review) |
 | `heimdall_evidence_image_inspections_total` | counter | `result` = `success` \| `error` (image searches for false-positive rules) |
 
 ## Architecture
@@ -313,7 +315,7 @@ Besides the standard controller-runtime metrics:
 | `--gcr-enabled` | | `true` | Google credential provider |
 | `--false-positive-mode` | `HEIMDALL_FALSE_POSITIVE_MODE` | `suggest` | `off` \| `suggest` \| `auto` |
 | `--false-positive-auto-rules` | | | Rule IDs applied even in suggest mode |
-| `--false-positive-auto-namespaces` | | | Namespaces where verdicts are applied in suggest mode |
+| `--false-positive-auto-namespaces` | | | Namespaces where a not-affected check result dismisses the finding in suggest mode |
 | `--false-positive-read-secrets` | | `false` | Search Secrets a container reads |
 | `--false-positive-go-symbols` | | `true` | Go symbol reachability rule (embedded vulnerability snapshot) |
 | `--false-positive-go-max-binary-mib` | | `256` | Executables larger than this are not read (finding stays Unknown) |

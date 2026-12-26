@@ -1,0 +1,5 @@
+{{define "content"}}
+<p class="tabs">{{range .Tabs}}{{if .Current}}<b>{{.Label}} ({{.N}})</b>{{else}}<a href="/to-review{{with .Tab}}?tab={{.}}{{end}}">{{.Label}} ({{.N}})</a>{{end}} {{end}}</p>
+<p class="note">{{.Help}}</p>
+{{if .Truncated}}<p class="note">Showing the first {{.Limit}} of {{.Total}}.</p>{{end}}
+{{template "rows" .Rows}}{{end}}
