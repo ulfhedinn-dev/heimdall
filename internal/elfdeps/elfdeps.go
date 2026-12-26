@@ -64,17 +64,23 @@ func Read(ra io.ReaderAt, size int64, terms []string) (*Info, error) {
 		return nil, fmt.Errorf("%w: no section table (packed?)", ErrUnreadable)
 	}
 	info := &Info{}
-	hasDynamic, hasInterp := false, false
+	var dynProg *elf.Prog
+	hasInterp := false
 	for _, p := range f.Progs {
 		switch p.Type {
 		case elf.PT_INTERP:
 			hasInterp = true
 		case elf.PT_DYNAMIC:
-			hasDynamic = true
+			dynProg = p
 		}
 	}
-	if hasDynamic != (f.Section(".dynamic") != nil) {
-		return nil, fmt.Errorf("%w: program headers and section headers disagree about the dynamic section", ErrUnreadable)
+	hasDynamic := dynProg != nil
+	if hasDynamic {
+		if err := checkDynamicSections(f, dynProg); err != nil {
+			return nil, err
+		}
+	} else if f.SectionByType(elf.SHT_DYNAMIC) != nil {
+		return nil, fmt.Errorf("%w: a dynamic section without a PT_DYNAMIC segment", ErrUnreadable)
 	}
 	if hasDynamic {
 		libs, err := f.ImportedLibraries()
@@ -122,6 +128,39 @@ func Read(ra io.ReaderAt, size int64, terms []string) (*Info, error) {
 		info.Mentions = m
 	}
 	return info, nil
+}
+
+// checkDynamicSections verifies that the section headers debug/elf reads the
+// dynamic table, its string table and the dynamic symbols from agree with what
+// the loader uses: PT_DYNAMIC and its DT_STRTAB and DT_SYMTAB. Section headers
+// are not used by the loader and can be edited to hide linkage, so any
+// disagreement means the result cannot be trusted.
+func checkDynamicSections(f *elf.File, dp *elf.Prog) error {
+	bad := func(format string, a ...any) error {
+		return fmt.Errorf("%w: section headers disagree with PT_DYNAMIC: %s", ErrUnreadable, fmt.Sprintf(format, a...))
+	}
+	dyn := f.SectionByType(elf.SHT_DYNAMIC)
+	if dyn == nil {
+		return bad("no dynamic section")
+	}
+	if dyn.Offset != dp.Off || dyn.FileSize == 0 || dyn.FileSize > dp.Filesz {
+		return bad("the dynamic section is not the PT_DYNAMIC segment")
+	}
+	if int(dyn.Link) >= len(f.Sections) {
+		return bad("dynamic string table index out of range")
+	}
+	strs := f.Sections[dyn.Link]
+	if v, err := f.DynValue(elf.DT_STRTAB); err != nil || len(v) != 1 || v[0] != strs.Addr || strs.Type != elf.SHT_STRTAB {
+		return bad("DT_STRTAB is not the dynamic string table section")
+	}
+	if sym := f.SectionByType(elf.SHT_DYNSYM); sym != nil {
+		if v, err := f.DynValue(elf.DT_SYMTAB); err != nil || len(v) != 1 || v[0] != sym.Addr {
+			return bad("DT_SYMTAB is not the dynamic symbol section")
+		}
+	} else if _, err := f.DynValue(elf.DT_SYMTAB); err == nil {
+		return bad("DT_SYMTAB without a dynamic symbol section")
+	}
+	return nil
 }
 
 type span struct{ off, end uint64 }

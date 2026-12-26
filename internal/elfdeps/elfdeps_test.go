@@ -21,9 +21,13 @@ type spec struct {
 	rodata   string
 	defined  []string // defined (exported) symbols
 	truncate int
-	trailer  string // bytes after the section table, covered only by a PT_LOAD
-	pie      bool   // set DF_1_PIE
-	noPDyn   bool   // omit PT_DYNAMIC although .dynamic exists
+	trailer  string          // bytes after the section table, covered only by a PT_LOAD
+	pie      bool            // set DF_1_PIE
+	noPDyn   bool            // omit PT_DYNAMIC although .dynamic exists
+	noAddrs  bool            // leave DT_STRTAB/DT_SYMTAB out
+	retype   elf.SectionType // retype the .dynamic section header
+	decoy    bool            // point the .dynamic section header elsewhere
+	badStr   bool            // DT_STRTAB does not match the section
 }
 
 type strtab struct{ b []byte }
@@ -64,6 +68,13 @@ func build(sp spec) []byte {
 	if sp.pie {
 		dyn(elf.DT_FLAGS_1, uint64(elf.DF_1_PIE))
 	}
+	strtabPos, symtabPos := -1, -1
+	if !sp.noDyn && !sp.noAddrs {
+		strtabPos = len(dynamic)
+		dyn(elf.DT_STRTAB, 0)
+		symtabPos = len(dynamic)
+		dyn(elf.DT_SYMTAB, 0)
+	}
 	dyn(elf.DT_NULL, 0)
 	for _, n := range sp.imports {
 		sym(dynstr.add(n), 0)
@@ -81,6 +92,7 @@ func build(sp spec) []byte {
 		data              []byte
 		link, info        uint32
 		entsize, addralgn uint64
+		addr              uint64
 	}
 	secs := []sec{{}}
 	secs = append(secs, sec{name: ".rodata", typ: elf.SHT_PROGBITS, flags: 2, data: []byte(sp.rodata), addralgn: 1}) // 1
@@ -135,6 +147,24 @@ func build(sp spec) []byte {
 		offs[i] = body.Len()
 		body.Write(secs[i].data)
 	}
+	if !sp.noDyn {
+		secs[2].addr, secs[3].addr = uint64(offs[2]), uint64(offs[3])
+		if strtabPos >= 0 {
+			v := uint64(offs[2])
+			if sp.badStr {
+				v++
+			}
+			le.PutUint64(secs[4].data[strtabPos+8:], v)
+			le.PutUint64(secs[4].data[symtabPos+8:], uint64(offs[3]))
+			copy(out0(&body, offs[4]), secs[4].data)
+		}
+		if sp.retype != 0 {
+			secs[4].typ = sp.retype
+		}
+		if sp.decoy {
+			offs[4] = offs[1]
+		}
+	}
 	shoff := body.Len()
 	if !sp.noSect {
 		for i, s := range secs {
@@ -142,7 +172,7 @@ func build(sp spec) []byte {
 			h = le.AppendUint32(h, names[i])
 			h = le.AppendUint32(h, uint32(s.typ))
 			h = le.AppendUint64(h, s.flags)
-			h = le.AppendUint64(h, 0)
+			h = le.AppendUint64(h, s.addr)
 			h = le.AppendUint64(h, uint64(offs[i]))
 			h = le.AppendUint64(h, uint64(len(s.data)))
 			h = le.AppendUint32(h, s.link)
@@ -318,5 +348,26 @@ func TestSectionBeyondEOF(t *testing.T) {
 	b := build(spec{typ: elf.ET_DYN, rodata: "abc"})
 	if _, err := Read(bytes.NewReader(b), 100, []string{"x"}); !errors.Is(err, ErrUnreadable) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func out0(b *bytes.Buffer, off int) []byte { return b.Bytes()[off:] }
+
+func TestSectionHeaderTamperingIsUnreadable(t *testing.T) {
+	base := spec{typ: elf.ET_DYN, interp: true, needed: []string{"libssl.so.3"}, rodata: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+	if _, err := read(t, base); err != nil {
+		t.Fatalf("untampered: %v", err)
+	}
+	for name, mod := range map[string]func(*spec){
+		"dynamic section retyped": func(s *spec) { s.retype = elf.SHT_PROGBITS },
+		"decoy dynamic section":   func(s *spec) { s.decoy = true },
+		"DT_STRTAB mismatch":      func(s *spec) { s.badStr = true },
+		"no DT_STRTAB":            func(s *spec) { s.noAddrs = true },
+	} {
+		sp := base
+		mod(&sp)
+		if _, err := read(t, sp); !errors.Is(err, ErrUnreadable) {
+			t.Errorf("%s: err = %v, want ErrUnreadable", name, err)
+		}
 	}
 }
