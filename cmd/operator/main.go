@@ -260,17 +260,19 @@ func main() {
 			setupLog.Error(err, "reset false-positive temp dir; large archives will be reported as not searched")
 		}
 		eng := &evidence.Engine{
-			Rules:          evidence.DefaultRules(),
-			Mode:           fpMode,
-			Images:         images,
-			PlatformRules:  evidence.DefaultPlatformRules(),
-			Platforms:      images,
-			ScanPlatform:   images.Platform,
-			Pods:           &evidence.PodInspector{Pods: mgr.GetClient(), Objects: mgr.GetAPIReader(), ReadSecrets: cfg.falsePositiveReadSecrets},
-			AutoRules:      csvSet(cfg.falsePositiveAutoRules),
-			AutoNamespaces: csvSet(cfg.falsePositiveAutoNamespaces),
-			ImageTimeout:   cfg.scanTimeout,
-			GoLimits:       evidence.GoLimits{MaxBinaryBytes: int64(cfg.goMaxBinaryMiB) << 20, MaxImageBytes: int64(cfg.goMaxImageMiB) << 20},
+			Rules:            evidence.DefaultRules(),
+			Mode:             fpMode,
+			Images:           images,
+			PlatformRules:    evidence.DefaultPlatformRules(),
+			Platforms:        images,
+			SecureExecRules:  evidence.DefaultSecureExecRules(),
+			SecureExecImages: images,
+			ScanPlatform:     images.Platform,
+			Pods:             &evidence.PodInspector{Pods: mgr.GetClient(), Objects: mgr.GetAPIReader(), ReadSecrets: cfg.falsePositiveReadSecrets},
+			AutoRules:        csvSet(cfg.falsePositiveAutoRules),
+			AutoNamespaces:   csvSet(cfg.falsePositiveAutoNamespaces),
+			ImageTimeout:     cfg.scanTimeout,
+			GoLimits:         evidence.GoLimits{MaxBinaryBytes: int64(cfg.goMaxBinaryMiB) << 20, MaxImageBytes: int64(cfg.goMaxImageMiB) << 20},
 		}
 		if cfg.falsePositiveGoSymbols {
 			rule, err := evidence.DefaultGoSymbolRule()
