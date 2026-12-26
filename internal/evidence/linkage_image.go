@@ -75,6 +75,20 @@ func mentioned(b []byte, terms []string) []string {
 	return out
 }
 
+// metadataPrefixes are files that list or describe installed files as text:
+// the package databases, the loader cache, documentation and headers. They
+// name every library of the image without using it, so they are not searched
+// for library, symbol and program names (only for FFI markers).
+var metadataPrefixes = []string{
+	"/etc/ld.so.cache", "/var/lib/dpkg/", "/lib/apk/db/", "/var/lib/rpm/", "/usr/lib/sysimage/rpm/", "/var/lib/apt/",
+	"/usr/share/doc/", "/usr/share/man/", "/usr/share/info/", "/usr/share/licenses/", "/usr/include/", "/usr/lib/pkgconfig/",
+	"/usr/lib64/pkgconfig/", "/usr/share/pkgconfig/",
+}
+
+func isMetadata(p string) bool {
+	return slices.ContainsFunc(metadataPrefixes, func(pre string) bool { return p == pre || strings.HasPrefix(p, pre) })
+}
+
 func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q LinkageQuery, lim LinkageLimits, res *LinkageImage) error {
 	if err := os.MkdirAll(s.tempDir(), 0o700); err != nil {
 		return fmt.Errorf("spool file: %w", err)
@@ -95,6 +109,8 @@ func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q
 		isFFI[t] = true
 	}
 	m := newMatcher(all)
+	ffiOnly := newMatcher(q.FFI)
+	byPath := map[string]int{}
 	interp := map[string]bool{}
 	var spooled, searched int64
 	maxSearched := lim.MaxImageBytes * 4
@@ -112,7 +128,16 @@ func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q
 		p := "/" + path.Clean("/" + hdr.Name)[1:]
 		switch hdr.Typeflag {
 		case tar.TypeReg:
-		case tar.TypeDir, tar.TypeSymlink, tar.TypeLink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo, tar.TypeXGlobalHeader:
+		case tar.TypeLink:
+			// A hard link is another name of an earlier file: an ELF file
+			// keeps its linkage under the new name.
+			if i, ok := byPath["/"+path.Clean("/" + hdr.Linkname)[1:]]; ok {
+				alias := res.Files[i]
+				alias.Path = p
+				res.Files = append(res.Files, alias)
+			}
+			continue
+		case tar.TypeDir, tar.TypeSymlink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo, tar.TypeXGlobalHeader:
 			continue // no content of its own (a hard link's content is its target's)
 		default:
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s has the unsupported entry type %q and was not searched", p, string(hdr.Typeflag)))
@@ -143,6 +168,7 @@ func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q
 				res.Unreadable = append(res.Unreadable, fmt.Sprintf("%s: %v", p, err))
 				continue
 			}
+			byPath[p] = len(res.Files)
 			res.Files = append(res.Files, f)
 			continue
 		}
@@ -158,7 +184,12 @@ func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q
 				interp[in] = true
 			}
 		}
-		found, n, err := m.scan(br)
+		mm := m
+		if isMetadata(p) {
+			mm = ffiOnly
+			res.MetadataFiles++
+		}
+		found, n, err := mm.scan(br)
 		searched += n
 		if err != nil {
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s could not be fully searched: %v", p, err))

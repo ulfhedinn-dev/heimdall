@@ -128,8 +128,15 @@ func TestEvalLinkagePluginsAndResolution(t *testing.T) {
 	mid := elfLib("/usr/lib64/libmid.so.1", "libmid.so.1", "libldb.so.2")
 	top := elfLib("/usr/lib64/libtop.so.1", "libtop.so.1", "libmid.so.1")
 	v = evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, elfExe("/bin/app"), mid, top}})
-	if verdictOf(v) != "unknown" || strings.Contains(strings.Join(v.unknown, "\n"), "libmid") || !strings.Contains(strings.Join(v.unknown, "\n"), "libtop") {
+	if verdictOf(v) != "unknown" || !strings.Contains(strings.Join(v.unknown, "\n"), "libmid") || !strings.Contains(strings.Join(v.unknown, "\n"), "libtop") {
 		t.Errorf("chain of libraries: %+v", v)
+	}
+	// Two plugins that link each other, and the library, are both orphans.
+	p1 := elfLib("/usr/lib/m/p1.so", "", "libldb.so.2", "p2.so")
+	p2 := elfLib("/usr/lib/m/p2.so", "", "p1.so")
+	v = evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, elfExe("/bin/app"), p1, p2}})
+	if verdictOf(v) != "unknown" || !strings.Contains(strings.Join(v.unknown, "\n"), "p1.so") {
+		t.Errorf("cycle of plugins: %+v", v)
 	}
 	// NEEDED by path and by an unversioned name resolve.
 	exe := elfExe("/bin/app", "/usr/lib64/libmid.so")
@@ -410,6 +417,46 @@ func tarReaderOf(t *testing.T, files map[string]string) *tar.Reader {
 		t.Fatal(err)
 	}
 	return tar.NewReader(&buf)
+}
+
+func TestReadLinkageSkipsMetadataForNamesOnly(t *testing.T) {
+	s := &RegistryImageSource{TempDir: t.TempDir()}
+	q := LinkageQuery{Terms: []string{"libz.so", "gzread"}, FFI: []string{"ctypes"}}
+	for _, p := range []string{"etc/ld.so.cache", "var/lib/dpkg/info/zlib1g:amd64.list", "var/lib/dpkg/status", "lib/apk/db/installed", "var/lib/rpm/Packages", "usr/share/doc/zlib/README", "usr/share/man/man3/gzread.3", "usr/include/zlib.h", "usr/lib/pkgconfig/zlib.pc"} {
+		var res LinkageImage
+		if err := s.readLinkage(context.Background(), tarReaderOf(t, map[string]string{p: "libz.so.1 gzread ctypes\n"}), q, LinkageLimits{MaxFileBytes: 1 << 20, MaxImageBytes: 1 << 30}, &res); err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Scripts) != 0 || res.MetadataFiles != 1 || res.FFICount != 1 {
+			t.Errorf("%s: scripts=%v metadata=%d ffi=%d", p, res.Scripts, res.MetadataFiles, res.FFICount)
+		}
+	}
+	// A file next to them is still searched.
+	var res LinkageImage
+	if err := s.readLinkage(context.Background(), tarReaderOf(t, map[string]string{"usr/share/app/run.sh": "libz.so.1", "usr/share/docs/x": "libz.so.1", "usr/include/../lib/x": "libz.so.1"}), q, LinkageLimits{MaxFileBytes: 1 << 20, MaxImageBytes: 1 << 30}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Scripts) != 3 {
+		t.Errorf("scripts = %v", res.Scripts)
+	}
+}
+
+func TestReadLinkageHardLinkAlias(t *testing.T) {
+	// The ELF content here is not parseable; the alias is only made for a file that was read.
+	s := &RegistryImageSource{TempDir: t.TempDir()}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{Name: "usr/lib/libx.so.1", Typeflag: tar.TypeReg, Size: 3, Mode: 0o644})
+	_, _ = tw.Write([]byte("abc"))
+	_ = tw.WriteHeader(&tar.Header{Name: "usr/lib/libx.so", Typeflag: tar.TypeLink, Linkname: "usr/lib/libx.so.1", Mode: 0o644})
+	_ = tw.Close()
+	var res LinkageImage
+	if err := s.readLinkage(context.Background(), tar.NewReader(&buf), LinkageQuery{}, LinkageLimits{MaxFileBytes: 1 << 20, MaxImageBytes: 1 << 30}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Files) != 0 || len(res.Gaps) != 0 {
+		t.Errorf("files=%v gaps=%v", res.Files, res.Gaps)
+	}
 }
 
 func TestReadLinkageFiles(t *testing.T) {

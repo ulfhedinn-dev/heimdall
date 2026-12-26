@@ -250,6 +250,7 @@ type LinkageImage struct {
 	Interpreters   []string        // distinct script interpreters, sorted
 	FFIFiles       []string        // files other than ELF files with FFI markers (at most maxFFIListed)
 	FFICount       int             // how many such files there are
+	MetadataFiles  int             // package databases, documentation and headers not searched for names
 	ConfigMentions []string        // terms found in the image config
 	// Unreadable are ELF files that could not be read ("path: reason") and
 	// Gaps other things not inspected. Either makes a verdict Unknown.
@@ -326,9 +327,9 @@ func evalLinkage(rule *LinkageRule, img LinkageImage) linkageVerdict {
 		reached, orphans := reachedBy(img, providers)
 		v.affected = append(v.affected, reached...)
 		for _, o := range orphans {
-			v.unknown = append(v.unknown, fmt.Sprintf("%s links the library, but no executable or library links it (a plugin or module loaded by name?)", o))
+			v.unknown = append(v.unknown, fmt.Sprintf("%s links the library, but no executable reaches it (a plugin or module loaded by name?)", o))
 		}
-		v.checked = append(v.checked, "no executable reaches the library through DT_NEEDED, and every ELF file linking it is itself linked by another file")
+		v.checked = append(v.checked, "no executable reaches the library through DT_NEEDED, and every ELF file linking it is itself reached from an executable")
 	}
 
 	// 2. Names as data: dlopen, dlsym and exec by name.
@@ -374,9 +375,9 @@ func evalLinkage(rule *LinkageRule, img LinkageImage) linkageVerdict {
 
 // reachedBy lists the executables that load a provider, directly or through
 // other libraries ("exe -> lib -> provider"), and the "orphans": ELF files
-// that link a provider (directly or through other files) but that no file
-// links and that are not executables. An orphan can only be loaded by name,
-// as a plugin or module.
+// that link a provider (directly or through other files) but that no
+// executable reaches. They can only be loaded by name, as a plugin or module
+// (or by another file nothing reaches).
 func reachedBy(img LinkageImage, providers []int) (reached, orphans []string) {
 	byName := map[string][]int{}
 	add := func(n string, i int) {
@@ -397,14 +398,6 @@ func reachedBy(img LinkageImage, providers []int) (reached, orphans []string) {
 		}
 	}
 	resolve := func(n string) []int { return byName[path.Base(n)] }
-	incoming := map[int]bool{}
-	for _, f := range img.Files {
-		for _, n := range f.Needed {
-			for _, j := range resolve(n) {
-				incoming[j] = true
-			}
-		}
-	}
 	parent := map[int]int{}
 	var queue []int
 	for i, f := range img.Files {
@@ -455,7 +448,7 @@ func reachedBy(img LinkageImage, providers []int) (reached, orphans []string) {
 		}
 	}
 	for i, f := range img.Files {
-		if links[i] && !slices.Contains(providers, i) && !f.Executable && !incoming[i] {
+		if _, isReached := parent[i]; links[i] && !isReached && !slices.Contains(providers, i) && !f.Executable {
 			orphans = append(orphans, f.Path)
 		}
 	}
@@ -620,6 +613,9 @@ func (e *Engine) judgeLinkage(ctx context.Context, inv *heimdallv1alpha1.ImageIn
 		a.Status = scanner.AssessmentNotAffected
 		a.Justification = r.Justification
 		a.Evidence = append([]string{fmt.Sprintf("no use of %s found (platform %s/%s, %d ELF files read):", r.Condition, e.ScanPlatform.OS, e.ScanPlatform.Architecture, len(img.Files))}, v.checked...)
+		if img.MetadataFiles > 0 {
+			a.Evidence = append(a.Evidence, fmt.Sprintf("%d package database, loader cache, documentation and header file(s) were not searched for names (they list every installed library)", img.MetadataFiles))
+		}
 		for _, nc := range r.NotCovered {
 			a.Evidence = append(a.Evidence, "not covered: "+nc)
 		}
@@ -695,7 +691,7 @@ func (e *Engine) linkageImage(ctx context.Context, inv *heimdallv1alpha1.ImageIn
 
 // linkageEngineVersion is bumped when the image reading or the evaluation
 // changes, so cached results are recomputed.
-const linkageEngineVersion = 2
+const linkageEngineVersion = 3
 
 func (e *Engine) lcached(key string) (LinkageImage, error, bool) { //nolint:revive // the bool reports a cache hit
 	e.mu.Lock()
