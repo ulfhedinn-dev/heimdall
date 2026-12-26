@@ -1,0 +1,415 @@
+package evidence
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/authn"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/ulfhedinn-dev/heimdall/internal/scanner"
+)
+
+func elfLib(p, soname string, needed ...string) LinkageFile {
+	return LinkageFile{Path: p, Soname: soname, Needed: needed}
+}
+
+func elfExe(p string, needed ...string) LinkageFile {
+	return LinkageFile{Path: p, Executable: true, Needed: needed}
+}
+
+func verdictOf(v linkageVerdict) string {
+	switch {
+	case len(v.affected) > 0:
+		return "affected"
+	case len(v.unknown) > 0:
+		return "unknown"
+	}
+	return "clean"
+}
+
+func TestEvalLinkageFeature(t *testing.T) {
+	libssl := elfLib("/usr/lib/libssl.so.3", "libssl.so.3", "libcrypto.so.3")
+	libssl.Mentions = []string{"libssl.so", "SSL_new_stream"} // the library names itself
+	curl := elfExe("/usr/bin/curl", "libssl.so.3", "libc.so.6")
+	for _, tc := range []struct {
+		name  string
+		files []LinkageFile
+		mod   func(*LinkageImage)
+		want  string
+		text  string
+	}{
+		{"library loaded, no QUIC import", []LinkageFile{libssl, curl}, nil, "clean", ""},
+		{"exact QUIC import", []LinkageFile{libssl, func() LinkageFile { f := curl; f.Imports = []string{"SSL_new_stream"}; return f }()}, nil, "affected", "imports SSL_new_stream"},
+		{"prefix QUIC import", []LinkageFile{libssl, func() LinkageFile { f := curl; f.Imports = []string{"OSSL_QUIC_client_method"}; return f }()}, nil, "affected", "OSSL_QUIC_client_method"},
+		{"dlopen by name", []LinkageFile{libssl, func() LinkageFile { f := curl; f.Mentions = []string{"libssl.so"}; return f }()}, nil, "unknown", "dlopen"},
+		{"dlsym by name", []LinkageFile{libssl, func() LinkageFile { f := curl; f.Mentions = []string{"SSL_new_stream"}; return f }()}, nil, "unknown", "SSL_new_stream"},
+		{"script names the library", []LinkageFile{libssl, curl}, func(i *LinkageImage) {
+			i.Scripts = []LinkageScript{{Path: "/app/run.py", Mentions: []string{"libssl.so"}}}
+		}, "unknown", "/app/run.py"},
+		{"image config names it", []LinkageFile{libssl, curl}, func(i *LinkageImage) { i.ConfigMentions = []string{"libssl.so"} }, "unknown", "image config"},
+		{"no library in the image", []LinkageFile{curl}, nil, "unknown", "was found"},
+		{"unreadable ELF file", []LinkageFile{libssl, curl}, func(i *LinkageImage) { i.Unreadable = []string{"/x: packed"} }, "unknown", "packed"},
+		{"size limit gap", []LinkageFile{libssl, curl}, func(i *LinkageImage) { i.Gaps = []string{"/big not read"} }, "unknown", "/big"},
+		{"python with a binding that links it", []LinkageFile{libssl, curl, elfExe("/usr/bin/python3.12"),
+			elfLib("/usr/lib/python3.12/lib-dynload/_ssl.cpython-312.so", "", "libssl.so.3")}, nil, "unknown", "scripting runtime"},
+		{"python without bindings to it", []LinkageFile{libssl, curl, elfExe("/usr/bin/python3.12")}, nil, "clean", ""},
+		{"script interpreter node with a binding", []LinkageFile{libssl, curl, elfLib("/usr/lib/node_modules/x/build/x.node", "", "libssl.so.3")}, func(i *LinkageImage) { i.Interpreters = []string{"node"} }, "unknown", "scripting runtime"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img := LinkageImage{Files: tc.files}
+			if tc.mod != nil {
+				tc.mod(&img)
+			}
+			v := evalLinkage(&opensslQUIC, img)
+			if got := verdictOf(v); got != tc.want {
+				t.Fatalf("verdict = %s (%+v), want %s", got, v, tc.want)
+			}
+			if all := strings.Join(append(v.affected, v.unknown...), "\n"); !strings.Contains(all, tc.text) {
+				t.Errorf("evidence %q lacks %q", all, tc.text)
+			}
+		})
+	}
+}
+
+func TestEvalLinkageWholeLibrary(t *testing.T) {
+	ldb := elfLib("/usr/lib64/libldb.so.2", "libldb.so.2", "libtevent.so.0")
+	smblib := elfLib("/usr/lib64/libsmbclient.so.0", "libsmbclient.so.0", "libldb.so.2")
+	for _, tc := range []struct {
+		name  string
+		files []LinkageFile
+		want  string
+		text  string
+	}{
+		{"nothing links it", []LinkageFile{ldb, smblib, elfExe("/usr/bin/app", "libc.so.6")}, "clean", ""},
+		{"executable links it directly", []LinkageFile{ldb, elfExe("/usr/bin/ldbsearch", "libldb.so.2")}, "affected", "/usr/bin/ldbsearch -> /usr/lib64/libldb.so.2"},
+		{"executable links it through another library", []LinkageFile{ldb, smblib, elfExe("/usr/bin/smbclient", "libsmbclient.so.0")}, "affected", "/usr/bin/smbclient -> /usr/lib64/libsmbclient.so.0 -> /usr/lib64/libldb.so.2"},
+		{"only a library links it", []LinkageFile{ldb, smblib, elfLib("/usr/lib/libother.so.1", "libother.so.1", "libsmbclient.so.0")}, "clean", ""},
+		{"a library that is not provided is not a path", []LinkageFile{ldb, elfExe("/usr/bin/app", "libmissing.so.1")}, "clean", ""},
+		{"a package program named by a binary", []LinkageFile{ldb, func() LinkageFile { f := elfExe("/usr/bin/app"); f.Mentions = []string{"smbclient"}; return f }()}, "unknown", "smbclient"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := evalLinkage(&sambaLibs, LinkageImage{Files: tc.files})
+			if got := verdictOf(v); got != tc.want {
+				t.Fatalf("verdict = %s (%+v), want %s", got, v, tc.want)
+			}
+			if all := strings.Join(append(v.affected, v.unknown...), "\n"); !strings.Contains(all, tc.text) {
+				t.Errorf("evidence %q lacks %q", all, tc.text)
+			}
+		})
+	}
+}
+
+func TestEvalLinkageStaticMusl(t *testing.T) {
+	musl := elfLib("/lib/ld-musl-aarch64.so.1", "libc.musl-aarch64.so.1")
+	app := elfExe("/bin/app", "libc.musl-aarch64.so.1")
+	static := LinkageFile{Path: "/bin/tool", Executable: true, Static: true}
+	if got := verdictOf(evalLinkage(&muslRegcomp, LinkageImage{Files: []LinkageFile{musl, app}})); got != "clean" {
+		t.Errorf("dynamic only: %s", got)
+	}
+	if got := verdictOf(evalLinkage(&muslRegcomp, LinkageImage{Files: []LinkageFile{musl, app, static}})); got != "unknown" {
+		t.Errorf("with a static executable: %s", got)
+	}
+	busybox := elfExe("/bin/busybox", "libc.musl-aarch64.so.1")
+	busybox.Imports = []string{"regcomp"}
+	if got := verdictOf(evalLinkage(&muslRegcomp, LinkageImage{Files: []LinkageFile{musl, busybox}})); got != "affected" {
+		t.Errorf("busybox importing regcomp: %s", got)
+	}
+	// The same static executable does not matter for a rule that does not ask for it.
+	if got := verdictOf(evalLinkage(&zlibGz, LinkageImage{Files: []LinkageFile{elfLib("/lib/libz.so.1", "libz.so.1"), static}})); got != "clean" {
+		t.Errorf("zlib with a static executable: %s", got)
+	}
+}
+
+func TestLinkageQuery(t *testing.T) {
+	q := linkageQuery([]*LinkageRule{&opensslQUIC, &sambaLibs})
+	for _, want := range []string{"libssl.so", "OSSL_QUIC_", "SSL_new_stream", "smbclient", "libldb.so"} {
+		if !contains(q.Terms, want) {
+			t.Errorf("terms lack %q", want)
+		}
+	}
+	if !contains(q.Symbols, "OSSL_QUIC_*") || contains(q.Symbols, "smbclient") {
+		t.Errorf("symbols = %v", q.Symbols)
+	}
+}
+
+func contains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+type fakeLinkage struct {
+	img   LinkageImage
+	err   error
+	calls int
+	q     LinkageQuery
+}
+
+func (f *fakeLinkage) InspectLinkage(_ context.Context, _, _ string, _ authn.Authenticator, _ v1.Platform, q LinkageQuery, _ LinkageLimits) (LinkageImage, error) {
+	f.calls++
+	f.q = q
+	return f.img, f.err
+}
+
+func linkageEngine(t *testing.T, mode Mode, src *fakeLinkage, rules []LinkageRule, pod func(*corev1.Pod), nodes ...client.Object) *Engine {
+	t.Helper()
+	c := newFakeClient(t, append(append(cleanConfigMaps(), appPod(pod)), nodes...)...)
+	return &Engine{Mode: mode, LinkageRules: rules, LinkageImages: src, Pods: &PodInspector{Pods: c, Objects: c},
+		ScanPlatform: v1.Platform{OS: "linux", Architecture: "arm64"}, Clock: func() time.Time { return time.Unix(0, 0) }}
+}
+
+func onNode(p *corev1.Pod) { p.Spec.NodeName = "n1" }
+
+func TestLinkageEngineVerdicts(t *testing.T) {
+	cleanImg := LinkageImage{Files: []LinkageFile{elfLib("/usr/lib/libssl.so.3", "libssl.so.3"), elfExe("/usr/bin/curl", "libssl.so.3")}}
+	arm := node("n1", "linux", "arm64")
+	finding := scanner.Finding{VulnID: "CVE-2026-124709", PackageName: "libssl3"}
+
+	t.Run("clean image is NotAffected but an unverified entry is not applied", func(t *testing.T) {
+		src := &fakeLinkage{img: cleanImg}
+		e := linkageEngine(t, ModeAuto, src, DefaultLinkageRules(), onNode, arm)
+		rep := reportWith(finding)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		a := rep.Findings[0].Assessment
+		if a == nil || a.Status != scanner.AssessmentNotAffected || a.Applied {
+			t.Fatalf("assessment = %+v", a)
+		}
+		if ev := strings.Join(a.Evidence, "\n"); !strings.Contains(ev, "not yet verified") || !strings.Contains(ev, "not covered:") {
+			t.Errorf("evidence = %s", ev)
+		}
+	})
+	t.Run("a verified entry is applied in auto mode", func(t *testing.T) {
+		r := opensslQUIC
+		r.Verified = true
+		e := linkageEngine(t, ModeAuto, &fakeLinkage{img: cleanImg}, []LinkageRule{r}, onNode, arm)
+		rep := reportWith(finding)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		if a := rep.Findings[0].Assessment; a == nil || a.Status != scanner.AssessmentNotAffected || !a.Applied {
+			t.Fatalf("assessment = %+v", a)
+		}
+	})
+	t.Run("suggest mode does not apply", func(t *testing.T) {
+		r := opensslQUIC
+		r.Verified = true
+		e := linkageEngine(t, ModeSuggest, &fakeLinkage{img: cleanImg}, []LinkageRule{r}, onNode, arm)
+		rep := reportWith(finding)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		if a := rep.Findings[0].Assessment; a == nil || a.Applied {
+			t.Fatalf("assessment = %+v", a)
+		}
+	})
+	t.Run("a QUIC import is Affected", func(t *testing.T) {
+		img := cleanImg
+		img.Files = append([]LinkageFile{}, img.Files...)
+		img.Files[1].Imports = []string{"SSL_new_stream"}
+		e := linkageEngine(t, ModeSuggest, &fakeLinkage{img: img}, DefaultLinkageRules(), onNode, arm)
+		rep := reportWith(finding)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		if a := rep.Findings[0].Assessment; a == nil || a.Status != scanner.AssessmentAffected {
+			t.Fatalf("assessment = %+v", a)
+		}
+	})
+	t.Run("a pod that starts a package program is Affected", func(t *testing.T) {
+		img := LinkageImage{Files: []LinkageFile{elfLib("/usr/lib64/libldb.so.2", "libldb.so.2")}}
+		e := linkageEngine(t, ModeSuggest, &fakeLinkage{img: img}, DefaultLinkageRules(), func(p *corev1.Pod) {
+			onNode(p)
+			p.Spec.Containers[0].Command = []string{"sh", "-c", "smbclient //srv/share"}
+		}, arm)
+		rep := reportWith(scanner.Finding{VulnID: "SUSE-SU-2026:6029-1", PackageName: "samba-client-libs"})
+		e.Assess(context.Background(), testInv(), rep, nil)
+		a := rep.Findings[0].Assessment
+		if a == nil || a.Status != scanner.AssessmentAffected || !strings.Contains(strings.Join(a.Evidence, "\n"), `"smbclient"`) {
+			t.Fatalf("assessment = %+v", a)
+		}
+	})
+	t.Run("a pod on another platform is Unknown", func(t *testing.T) {
+		e := linkageEngine(t, ModeSuggest, &fakeLinkage{img: cleanImg}, DefaultLinkageRules(), onNode, node("n1", "linux", "amd64"))
+		rep := reportWith(finding)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		if a := rep.Findings[0].Assessment; a == nil || a.Status != scanner.AssessmentUnknown {
+			t.Fatalf("assessment = %+v", a)
+		}
+	})
+	t.Run("no pod is Unknown", func(t *testing.T) {
+		c := newFakeClient(t)
+		e := &Engine{Mode: ModeSuggest, LinkageRules: DefaultLinkageRules(), LinkageImages: &fakeLinkage{img: cleanImg}, Pods: &PodInspector{Pods: c, Objects: c}, ScanPlatform: v1.Platform{OS: "linux", Architecture: "arm64"}}
+		rep := reportWith(finding)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		if a := rep.Findings[0].Assessment; a == nil || a.Status != scanner.AssessmentUnknown || !strings.Contains(strings.Join(a.Evidence, " "), "no running pod") {
+			t.Fatalf("assessment = %+v", a)
+		}
+	})
+	t.Run("an image error is Unknown", func(t *testing.T) {
+		e := linkageEngine(t, ModeSuggest, &fakeLinkage{err: errors.New("pull failed")}, DefaultLinkageRules(), onNode, arm)
+		rep := reportWith(finding)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		if a := rep.Findings[0].Assessment; a == nil || a.Status != scanner.AssessmentUnknown || !strings.Contains(strings.Join(a.Evidence, " "), "pull failed") {
+			t.Fatalf("assessment = %+v", a)
+		}
+	})
+	t.Run("one image read answers several findings and is cached", func(t *testing.T) {
+		src := &fakeLinkage{img: cleanImg}
+		e := linkageEngine(t, ModeSuggest, src, DefaultLinkageRules(), onNode, arm)
+		rep := reportWith(finding, scanner.Finding{VulnID: "CVE-2026-107494", PackageName: "libssl3"}, scanner.Finding{VulnID: "CVE-2026-85091", PackageName: "zlib"}, scanner.Finding{VulnID: "CVE-1", PackageName: "libssl3"})
+		e.Assess(context.Background(), testInv(), rep, nil)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		if src.calls != 1 {
+			t.Errorf("image reads = %d, want 1", src.calls)
+		}
+		if rep.Findings[3].Assessment != nil {
+			t.Error("uncovered finding assessed")
+		}
+		if a := rep.Findings[2].Assessment; a == nil || a.Status != scanner.AssessmentUnknown { // no libz in this image
+			t.Errorf("zlib = %+v", a)
+		}
+	})
+	t.Run("another rule's verdict is kept unless this one finds a use", func(t *testing.T) {
+		e := linkageEngine(t, ModeSuggest, &fakeLinkage{img: cleanImg}, DefaultLinkageRules(), onNode, arm)
+		f := finding
+		f.Assessment = &scanner.Assessment{Rule: "other", Status: scanner.AssessmentNotAffected}
+		rep := reportWith(f)
+		e.Assess(context.Background(), testInv(), rep, nil)
+		if rep.Findings[0].Assessment.Rule != "other" {
+			t.Errorf("verdict replaced: %+v", rep.Findings[0].Assessment)
+		}
+	})
+}
+
+func TestLinkageRulesAreConsistent(t *testing.T) {
+	seen := map[string]bool{}
+	for _, r := range DefaultLinkageRules() {
+		if seen[r.ID] || r.ID == "" || r.Version == 0 || r.Source == "" || r.Justification == "" || len(r.Libraries) == 0 || len(r.Stems) == 0 {
+			t.Errorf("rule %+v is incomplete or duplicated", r.ID)
+		}
+		seen[r.ID] = true
+		// Every library has a stem that finds it as data.
+		for _, l := range r.Libraries {
+			if !strings.HasPrefix(l, r.Stems[0][:4]) && !anyPrefix(r.Stems, l) {
+				t.Errorf("%s: library %s has no stem", r.ID, l)
+			}
+		}
+	}
+}
+
+func anyPrefix(stems []string, lib string) bool {
+	for _, s := range stems {
+		if strings.HasPrefix(lib, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestShebangInterpreter(t *testing.T) {
+	for in, want := range map[string]string{
+		"#!/bin/sh\necho":                   "sh",
+		"#!/usr/bin/env python3\nimport os": "python3",
+		"#!/usr/bin/env -S node --flag\n":   "node",
+		"#! /usr/bin/perl -w\n":             "perl",
+		"#!/usr/bin/env\n":                  "",
+		"#!\n":                              "",
+	} {
+		if got := shebangInterpreter([]byte(in)); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+func tarReaderOf(t *testing.T, files map[string]string) *tar.Reader {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	for _, n := range names {
+		if err := tw.WriteHeader(&tar.Header{Name: n, Mode: 0o755, Size: int64(len(files[n])), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(tw, files[n]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return tar.NewReader(&buf)
+}
+
+func TestReadLinkageFiles(t *testing.T) {
+	s := &RegistryImageSource{TempDir: t.TempDir()}
+	q := LinkageQuery{Terms: []string{"libssl.so", "smbclient"}, Symbols: []string{"SSL_new_stream"}}
+	var res LinkageImage
+	big := "#!/bin/sh\n" + strings.Repeat("x", maxLinkageScript)
+	tr := tarReaderOf(t, map[string]string{
+		"app/run.sh":     "#!/bin/sh\nexec smbclient //x\n",
+		"app/start":      "#!/usr/bin/env python3\nprint(1)\n",
+		"app/lib.py":     "import ctypes\nctypes.CDLL('libssl.so.3')\n",
+		"app/notes.txt":  "libssl.so is mentioned here but this is not a script\n",
+		"app/big.sh":     big,
+		"usr/bin/broken": "\x7fELF not really an elf file at all, just bytes",
+		"usr/bin/tiny":   "ab",
+	})
+	if err := s.readLinkage(context.Background(), tr, q, LinkageLimits{MaxFileBytes: 1 << 20, MaxImageBytes: 1 << 30}, &res); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, sc := range res.Scripts {
+		paths = append(paths, sc.Path+":"+strings.Join(sc.Mentions, ","))
+	}
+	got := strings.Join(sortedStrings(paths), " ")
+	if got != "/app/lib.py:libssl.so /app/run.sh:smbclient" {
+		t.Errorf("scripts = %s", got)
+	}
+	if strings.Join(res.Interpreters, ",") != "python3,sh" {
+		t.Errorf("interpreters = %v", res.Interpreters)
+	}
+	if len(res.Unreadable) != 1 || !strings.Contains(res.Unreadable[0], "/usr/bin/broken") {
+		t.Errorf("unreadable = %v", res.Unreadable)
+	}
+	if len(res.Gaps) != 1 || !strings.Contains(res.Gaps[0], "/app/big.sh") {
+		t.Errorf("gaps = %v", res.Gaps)
+	}
+	if ents, _ := os.ReadDir(s.TempDir); len(ents) != 0 {
+		t.Errorf("temp files left: %v", ents)
+	}
+}
+
+func sortedStrings(s []string) []string {
+	out := append([]string(nil), s...)
+	for i := range out {
+		for j := i + 1; j < len(out); j++ {
+			if out[j] < out[i] {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
+}
+
+func TestReadLinkageImageLimit(t *testing.T) {
+	s := &RegistryImageSource{TempDir: t.TempDir()}
+	elf := "\x7fELF" + strings.Repeat("x", 100)
+	var res LinkageImage
+	tr := tarReaderOf(t, map[string]string{"usr/bin/a": elf, "usr/bin/b": elf})
+	if err := s.readLinkage(context.Background(), tr, LinkageQuery{}, LinkageLimits{MaxFileBytes: 1 << 20, MaxImageBytes: 150}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Gaps) == 0 || !strings.Contains(strings.Join(res.Gaps, " "), "image limit") {
+		t.Errorf("gaps = %v", res.Gaps)
+	}
+}

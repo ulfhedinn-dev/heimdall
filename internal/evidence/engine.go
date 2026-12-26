@@ -77,6 +77,12 @@ type Engine struct {
 	SecureExecRules  []SecureExecRule
 	SecureExecImages SecureExecSource
 
+	// LinkageRules rule out CVEs in native libraries by what the image's ELF
+	// files link; LinkageImages reads them for the scanner's platform.
+	LinkageRules  []LinkageRule
+	LinkageImages LinkageSource
+	LinkageLimits LinkageLimits
+
 	// AutoRules retire NotAffected findings of these rule IDs even in
 	// suggest mode.
 	AutoRules map[string]bool
@@ -99,6 +105,7 @@ type Engine struct {
 	pcache   map[string]PlatformImage
 	gcache   map[string]GoImage
 	scache   map[string]SecureExecImage
+	lcache   map[string]LinkageImage
 	failures map[string]time.Time
 	slot     chan struct{}
 	slotOnce sync.Once
@@ -176,6 +183,9 @@ func (e *Engine) Assess(ctx context.Context, inv *heimdallv1alpha1.ImageInventor
 	}
 	if e.GoSymbols != nil {
 		e.assessGoSymbols(ctx, inv, rep, auth)
+	}
+	if len(e.LinkageRules) > 0 {
+		e.assessLinkage(ctx, inv, rep, auth)
 	}
 }
 
