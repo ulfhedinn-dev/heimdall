@@ -80,9 +80,27 @@ func mentioned(b []byte, terms []string) []string {
 // name every library of the image without using it, so they are not searched
 // for library, symbol and program names (only for FFI markers).
 var metadataPrefixes = []string{
-	"/etc/ld.so.cache", "/var/lib/dpkg/", "/lib/apk/db/", "/var/lib/rpm/", "/usr/lib/sysimage/rpm/", "/var/lib/apt/",
+	"/etc/ld.so.cache", "/var/cache/ldconfig/", "/var/lib/zypp/", "/var/cache/zypp/", "/etc/services", "/var/lib/dpkg/", "/lib/apk/db/", "/var/lib/rpm/", "/usr/lib/sysimage/rpm/", "/var/lib/apt/",
 	"/usr/share/doc/", "/usr/share/man/", "/usr/share/info/", "/usr/share/licenses/", "/usr/include/", "/usr/lib/pkgconfig/",
 	"/usr/lib64/pkgconfig/", "/usr/share/pkgconfig/",
+}
+
+// stdlibPrefixes are the directories of scripting languages' own standard
+// libraries. They mention ctypes, find_library and library names because they
+// are the FFI machinery, which does nothing until an application script calls
+// it, and that script is searched. Packages the application installs
+// (site-packages, dist-packages, gems, vendor and site Perl) are not skipped.
+var stdlibPrefixes = []string{
+	"/usr/lib/python3", "/usr/lib64/python3", "/usr/local/lib/python3", "/usr/lib/pypy3",
+	"/usr/lib/perl5/", "/usr/share/perl/", "/usr/share/perl5/", "/usr/lib/x86_64-linux-gnu/perl", "/usr/lib/aarch64-linux-gnu/perl", "/usr/local/lib/perl5/",
+	"/usr/lib/ruby/", "/usr/lib64/ruby/",
+}
+
+var thirdPartyDirs = []string{"/site-packages/", "/dist-packages/", "/gems/", "/vendor_perl/", "/site_perl/", "/vendor_ruby/", "/site_ruby/", "/lib-dynload/"}
+
+func isStdlib(p string) bool {
+	return slices.ContainsFunc(stdlibPrefixes, func(pre string) bool { return strings.HasPrefix(p, pre) }) &&
+		!slices.ContainsFunc(thirdPartyDirs, func(d string) bool { return strings.Contains(p, d) })
 }
 
 func isMetadata(p string) bool {
@@ -183,6 +201,13 @@ func (s *RegistryImageSource) readLinkage(ctx context.Context, tr *tar.Reader, q
 			if in := shebangInterpreter(line); in != "" {
 				interp[in] = true
 			}
+		}
+		if isStdlib(p) {
+			res.StdlibFiles++
+			if _, err := io.Copy(io.Discard, br); err != nil {
+				res.Gaps = append(res.Gaps, fmt.Sprintf("%s could not be read: %v", p, err))
+			}
+			continue
 		}
 		mm := m
 		if isMetadata(p) {

@@ -189,7 +189,7 @@ func TestLinkageQuery(t *testing.T) {
 	if !contains(q.FFI, "find_library") {
 		t.Errorf("ffi = %v", q.FFI)
 	}
-	for _, want := range []string{"libssl.so", "OSSL_QUIC_", "SSL_new_stream", "smbclient", "libldb.so"} {
+	for _, want := range []string{"libssl.so", "OSSL_QUIC_", "SSL_new_stream", "smbclient", "libldb"} {
 		if !contains(q.Terms, want) {
 			t.Errorf("terms lack %q", want)
 		}
@@ -360,13 +360,13 @@ func TestLinkageEngineVerdicts(t *testing.T) {
 func TestLinkageRulesAreConsistent(t *testing.T) {
 	seen := map[string]bool{}
 	for _, r := range DefaultLinkageRules() {
-		if seen[r.ID] || r.ID == "" || r.Version == 0 || r.Source == "" || r.Justification == "" || len(r.Libraries) == 0 || len(r.Stems) == 0 {
+		if seen[r.ID] || r.ID == "" || r.Version == 0 || r.Source == "" || r.Justification == "" || len(r.Libraries) == 0 || (len(r.Stems) == 0 && !r.StaticUnknown) {
 			t.Errorf("rule %+v is incomplete or duplicated", r.ID)
 		}
 		seen[r.ID] = true
 		// Every library has a stem that finds it as data.
 		for _, l := range r.Libraries {
-			if !strings.HasPrefix(l, r.Stems[0][:4]) && !anyPrefix(r.Stems, l) {
+			if len(r.Stems) > 0 && !anyPrefix(r.Stems, l) {
 				t.Errorf("%s: library %s has no stem", r.ID, l)
 			}
 		}
@@ -530,5 +530,113 @@ func TestReadLinkageImageLimit(t *testing.T) {
 	}
 	if len(res.Gaps) == 0 || !strings.Contains(strings.Join(res.Gaps, " "), "image limit") {
 		t.Errorf("gaps = %v", res.Gaps)
+	}
+}
+
+func TestEvalLinkageBuildTools(t *testing.T) {
+	libz := elfLib("/lib/libz.so.1", "libz.so.1")
+	app := elfExe("/usr/bin/tool", "libz.so.1")
+	img := LinkageImage{Files: []LinkageFile{libz, app}, MetadataFiles: 3}
+	if got := verdictOf(evalLinkage(&zlibGz, img)); got != "clean" {
+		t.Fatalf("no build tools: %s", got)
+	}
+	for _, tool := range []string{"/usr/bin/gcc", "/usr/bin/cc", "/usr/bin/x86_64-linux-gnu-gcc-12", "/usr/bin/make", "/usr/bin/pkg-config", "/usr/bin/clang"} {
+		img.Files = []LinkageFile{libz, app, elfExe(tool)}
+		v := evalLinkage(&zlibGz, img)
+		if verdictOf(v) != "unknown" || !strings.Contains(strings.Join(v.unknown, "\n"), "build tools") {
+			t.Errorf("%s: %+v", tool, v)
+		}
+	}
+	// Without skipped metadata the tools do not matter.
+	img.MetadataFiles = 0
+	if got := verdictOf(evalLinkage(&zlibGz, img)); got != "clean" {
+		t.Errorf("no metadata skipped: %s", got)
+	}
+	// An unrelated program with a similar name is not a build tool.
+	img.MetadataFiles = 3
+	img.Files = []LinkageFile{libz, app, elfExe("/usr/bin/ccache-stats"), elfExe("/usr/bin/makefs")}
+	if got := verdictOf(evalLinkage(&zlibGz, img)); got != "clean" {
+		t.Errorf("look-alikes: %s", got)
+	}
+}
+
+func TestLinkageImageVerdict(t *testing.T) {
+	libz := elfLib("/lib/libz.so.1", "libz.so.1")
+	st, lines := LinkageImageVerdict(&zlibGz, LinkageImage{Files: []LinkageFile{libz, elfExe("/bin/a", "libz.so.1")}})
+	if st != "NotAffected" || len(lines) == 0 {
+		t.Errorf("%s %v", st, lines)
+	}
+	st, _ = LinkageImageVerdict(&zlibGz, LinkageImage{})
+	if st != "Unknown" {
+		t.Errorf("empty image: %s", st)
+	}
+}
+
+func TestEvalLinkageOnlyOwnTerms(t *testing.T) {
+	// Another rule's terms in the shared search results are not this rule's mentions.
+	libz := elfLib("/lib/libz.so.1", "libz.so.1")
+	app := elfExe("/usr/bin/tool", "libz.so.1")
+	app.Mentions = []string{"libssl.so", "smbclient", "regcomp"}
+	img := LinkageImage{Files: []LinkageFile{libz, app}, Scripts: []LinkageScript{{Path: "/x.sh", Mentions: []string{"libldb.so"}}}, ConfigMentions: []string{"smbclient"}}
+	if got := verdictOf(evalLinkage(&zlibGz, img)); got != "clean" {
+		t.Errorf("zlib: %s", got)
+	}
+	app.Mentions = []string{"libz.so"}
+	img.Files = []LinkageFile{libz, app}
+	if got := verdictOf(evalLinkage(&zlibGz, img)); got != "unknown" {
+		t.Errorf("zlib with its own stem: %s", got)
+	}
+}
+
+func TestEvalLinkageOwnDirsAndFamily(t *testing.T) {
+	ldb := elfLib("/usr/lib64/libldb.so.2", "libldb.so.2")
+	own := elfLib("/usr/lib64/ldb2/modules/ldb/asq.so", "", "libldb.so.2")
+	other := elfLib("/opt/app/plugins/x.so", "", "libldb.so.2")
+	if got := verdictOf(evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, elfExe("/bin/app"), own}})); got != "clean" {
+		t.Errorf("plugin in the package's own directory: %s", got)
+	}
+	v := evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, elfExe("/bin/app"), own, other}})
+	if verdictOf(v) != "unknown" || !strings.Contains(strings.Join(v.unknown, "\n"), "/opt/app/plugins/x.so") {
+		t.Errorf("plugin elsewhere: %+v", v)
+	}
+	// Files in the package's own directories name its programs in log strings.
+	ownLog := elfLib("/usr/lib64/samba/libsmbd-base-samba4.so", "", "libldb.so.2")
+	ownLog.Mentions = []string{"smbd", "nmbd"}
+	if got := verdictOf(evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, elfExe("/bin/app"), ownLog}})); got != "clean" {
+		t.Errorf("own directory mentions: %s", got)
+	}
+	// The package's own libraries (named like its stems) are not plugins.
+	dce := elfLib("/usr/lib64/libdcerpc.so.0.0.1", "libdcerpc.so.0", "libldb.so.2")
+	if got := verdictOf(evalLinkage(&sambaLibs, LinkageImage{Files: []LinkageFile{ldb, elfExe("/bin/app"), dce}})); got != "clean" {
+		t.Errorf("the package's own library: %s", got)
+	}
+	// Another version of the library names itself.
+	ssl3 := elfLib("/usr/lib/libssl.so.3", "libssl.so.3")
+	ssl11 := elfLib("/usr/lib64/libssl.so.1.1", "libssl.so.1.1")
+	ssl11.Mentions = []string{"libssl.so"}
+	if got := verdictOf(evalLinkage(&opensslQUIC, LinkageImage{Files: []LinkageFile{ssl3, ssl11, elfExe("/bin/app", "libssl.so.3")}})); got != "clean" {
+		t.Errorf("sibling version: %s", got)
+	}
+}
+
+func TestReadLinkageStdlibSkippedButNotPackages(t *testing.T) {
+	s := &RegistryImageSource{TempDir: t.TempDir()}
+	q := LinkageQuery{Terms: []string{"libz.so"}, FFI: []string{"ctypes"}}
+	read := func(p string) LinkageImage {
+		var res LinkageImage
+		if err := s.readLinkage(context.Background(), tarReaderOf(t, map[string]string{p: "ctypes libz.so.1"}), q, LinkageLimits{MaxFileBytes: 1 << 20, MaxImageBytes: 1 << 30}, &res); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	for _, p := range []string{"usr/lib/python3.12/ctypes/util.py", "usr/lib/python3/dist-packages-not/x.py", "usr/lib/perl5/5.36/DynaLoader.pm", "usr/lib/ruby/3.1.0/fiddle.rb"} {
+		if r := read(p); r.StdlibFiles != 1 || len(r.Scripts) != 0 || r.FFICount != 0 {
+			t.Errorf("%s: %+v", p, r)
+		}
+	}
+	for _, p := range []string{"usr/lib/python3.12/site-packages/app/x.py", "usr/lib/python3/dist-packages/app/x.py", "usr/lib/ruby/gems/3.1.0/gems/ffi/x.rb", "usr/lib/perl5/vendor_perl/Foo.pm", "app/run.py", "usr/lib/python3.12/lib-dynload/x.py"} {
+		if r := read(p); r.StdlibFiles != 0 || len(r.Scripts) != 1 || r.FFICount != 1 {
+			t.Errorf("%s: %+v", p, r)
+		}
 	}
 }
