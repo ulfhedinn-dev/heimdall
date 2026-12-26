@@ -19,6 +19,11 @@ linters:
     - unparam
     - unused
   settings:
+    misspell:
+      # RELA/rela are ELF relocation-with-addend names (DT_RELA, SHT_RELA), not typos.
+      ignore-rules:
+        - rela
+        - RELA
     revive:
       rules:
         - name: var-naming
