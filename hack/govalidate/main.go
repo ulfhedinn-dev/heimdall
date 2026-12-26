@@ -114,6 +114,13 @@ func validate(ctx context.Context, snap *govulndb.Snapshot, ref string, plat v1.
 		if hdr.Typeflag != tar.TypeReg || hdr.Mode&0o111 == 0 || hdr.Size < 64 || hdr.Size > 512<<20 {
 			continue
 		}
+		// Zip-slip guard: entry names are untrusted. Skip anything that tries to
+		// climb out of the archive root; the name is only ever used as a label and
+		// is flattened by extractPath before it touches the filesystem.
+		if strings.Contains(hdr.Name, "..") {
+			fmt.Fprintf(os.Stderr, "  skipping entry with '..' in name: %q\n", hdr.Name)
+			continue
+		}
 		head := make([]byte, 4)
 		if _, err := io.ReadFull(tr, head); err != nil || string(head) != "\x7fELF" {
 			continue
