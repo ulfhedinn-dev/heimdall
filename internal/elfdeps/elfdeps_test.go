@@ -34,6 +34,8 @@ type spec struct {
 	gnu                                              bool            // GNU hash table instead of DT_HASH
 	gnuNoTerm                                        bool            // GNU hash chain without a terminator
 	overlap                                          bool            // a second, overlapping PT_LOAD
+	symLink                                          bool            // dynsym names its symbols from another string table
+	dupSymtab                                        bool            // a second DT_SYMTAB in place of the hash tag, and dynsym retyped
 	relSym                                           int             // add a RELA entry referring to this symbol index (0 = none)
 }
 
@@ -85,7 +87,9 @@ func build(sp spec) []byte {
 		dyn(elf.DT_STRSZ, 0)
 		if !sp.noHash {
 			hashPos = len(dynamic)
-			if sp.gnu {
+			if sp.dupSymtab {
+				dyn(elf.DT_SYMTAB, 0)
+			} else if sp.gnu {
 				dyn(elf.DT_GNU_HASH, 0)
 			} else {
 				dyn(elf.DT_HASH, 0)
@@ -225,13 +229,23 @@ func build(sp spec) []byte {
 				le.PutUint64(secs[4].data[relaPos+8:], uint64(offs[6]))
 			}
 			if hashPos >= 0 {
-				le.PutUint64(secs[4].data[hashPos+8:], uint64(offs[5]))
+				v := uint64(offs[5])
+				if sp.dupSymtab {
+					v = uint64(offs[3])
+				}
+				le.PutUint64(secs[4].data[hashPos+8:], v)
 			}
 			copy(out0(&body, offs[4]), secs[4].data)
 		}
 		if sp.retype != 0 {
 			secs[4].typ = sp.retype
 		}
+	}
+	if sp.symLink && !sp.noDyn {
+		secs[3].link = uint32(shIdx)
+	}
+	if sp.dupSymtab && !sp.noDyn {
+		secs[3].typ = elf.SHT_PROGBITS
 	}
 	hoffs := slices.Clone(offs)
 	hsize := make([]int, len(secs))

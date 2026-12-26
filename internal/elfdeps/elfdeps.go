@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sort"
 )
@@ -155,7 +156,7 @@ func checkDynamicSections(f *elf.File, ra io.ReaderAt, dp *elf.Prog) error {
 	}
 	slices.SortFunc(loads, func(a, b *elf.Prog) int { return cmp.Compare(a.Vaddr, b.Vaddr) })
 	for i := 1; i < len(loads); i++ {
-		if loads[i].Vaddr < loads[i-1].Vaddr+loads[i-1].Memsz {
+		if loads[i-1].Memsz > math.MaxUint64-loads[i-1].Vaddr || loads[i].Vaddr < loads[i-1].Vaddr+loads[i-1].Memsz {
 			return bad("overlapping PT_LOAD segments (the loader's mapping would be ambiguous)")
 		}
 	}
@@ -168,6 +169,25 @@ func checkDynamicSections(f *elf.File, ra io.ReaderAt, dp *elf.Prog) error {
 	}
 	if int(dyn.Link) >= len(f.Sections) {
 		return bad("dynamic string table index out of range")
+	}
+	// A tag the loader would act on must appear at most once; a duplicate
+	// (the loader takes the last, debug/elf the first) is a hiding attempt.
+	var dupTag error
+	nTag := func(tag elf.DynTag) int {
+		v, err := f.DynValue(tag)
+		if err != nil {
+			return 0
+		}
+		return len(v)
+	}
+	for _, tag := range []elf.DynTag{elf.DT_STRTAB, elf.DT_STRSZ, elf.DT_SYMTAB, elf.DT_HASH, elf.DT_GNU_HASH,
+		elf.DT_RELA, elf.DT_RELASZ, elf.DT_REL, elf.DT_RELSZ, elf.DT_JMPREL, elf.DT_PLTRELSZ, elf.DT_PLTREL} {
+		if nTag(tag) > 1 {
+			dupTag = bad(fmt.Sprintf("dynamic tag %v appears more than once", tag))
+		}
+	}
+	if dupTag != nil {
+		return dupTag
 	}
 	value := func(tag elf.DynTag) (uint64, bool) {
 		v, err := f.DynValue(tag)
@@ -196,7 +216,7 @@ func checkDynamicSections(f *elf.File, ra io.ReaderAt, dp *elf.Prog) error {
 		return bad("DT_STRSZ is not the size of the dynamic string table section")
 	}
 	symOff, hasSymtab := mapped(elf.DT_SYMTAB)
-	if _, present := value(elf.DT_SYMTAB); present && !hasSymtab {
+	if present := nTag(elf.DT_SYMTAB) > 0; present && !hasSymtab {
 		return bad("DT_SYMTAB is not in a loaded segment")
 	}
 	sym := f.SectionByType(elf.SHT_DYNSYM)
@@ -205,6 +225,8 @@ func checkDynamicSections(f *elf.File, ra io.ReaderAt, dp *elf.Prog) error {
 		return nil
 	case sym == nil || !hasSymtab || sym.Offset != symOff:
 		return bad("DT_SYMTAB is not the bytes of the dynamic symbol section")
+	case sym.Link != dyn.Link:
+		return bad("the dynamic symbol section names its symbols from a different string table than DT_STRTAB")
 	}
 	count, err := symbolCount(f, ra, value, mapped)
 	if err != nil {
