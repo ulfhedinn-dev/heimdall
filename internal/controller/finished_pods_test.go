@@ -311,3 +311,27 @@ func TestExistingInventoryHeldByFinishedPodBecomesIdle(t *testing.T) {
 		t.Fatalf("existing sighting must not be duplicated: %v", inv.Status.Sightings)
 	}
 }
+
+// A rollback first seen already finished clears the supersede mark of the
+// image that ran again, and the image it rolled back from is superseded.
+func TestFinishedPodOfRolledBackImageClearsSupersede(t *testing.T) {
+	now := clock0
+	a1 := runPod("restore-test-1", "v1", digestA, corev1.PodSucceeded, now.Add(-30*testDay))
+	b := runPod("restore-test-2", "v2", digestB, corev1.PodSucceeded, now.Add(-15*testDay))
+	c := newClient(t, monthlyCronJob(), jobOf("restore-test-1"), jobOf("restore-test-2"), jobOf("restore-test-3"), a1, b, reportFor(digestA), reportFor(digestB))
+	reconcilePods(t, c, now, a1, b)
+	if got := supersededBy(t, c, digestA); got != "reg.example/app:v2" {
+		t.Fatalf("setup: supersededBy = %q", got)
+	}
+	a2 := runPod("restore-test-3", "v1", digestA, corev1.PodSucceeded, now.Add(-time.Hour))
+	if err := c.Create(context.Background(), a2); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePods(t, c, now, a2)
+	if got := supersededBy(t, c, digestA); got != "" {
+		t.Fatalf("rolled-back image still superseded by %q", got)
+	}
+	if got := supersededBy(t, c, digestB); got != "reg.example/app:v1" {
+		t.Fatalf("image rolled back from: supersededBy = %q", got)
+	}
+}

@@ -105,13 +105,15 @@ func (r *PodReconciler) ensureFinishedStatus(ctx context.Context, inv *heimdallv
 	}
 	// A pod that ran while Heimdall watched already started a run when the
 	// image went active; only a pod first seen finished adds one.
-	if !(wasTracked && inv.Status.Active) {
+	if !wasTracked || !inv.Status.Active {
 		var added bool
 		if inv.Status.Sightings, added = addSightingSorted(inv.Status.Sightings, fin.start); added {
 			changed = true
 		}
 	}
+	seenAgain := false
 	if inv.Status.LastSeen == nil || fin.end.After(inv.Status.LastSeen.Time) {
+		seenAgain = inv.Status.LastSeen != nil
 		inv.Status.LastSeen = &metav1.Time{Time: fin.end}
 		changed = true
 	}
@@ -138,6 +140,13 @@ func (r *PodReconciler) ensureFinishedStatus(ctx context.Context, inv *heimdallv
 	}
 	if !changed {
 		return nil
+	}
+	if seenAgain && !wasTracked {
+		// The image ran again after what was recorded (a rollback seen only
+		// once finished), so an earlier supersede no longer holds.
+		if err := r.clearSuperseded(ctx, inv.Spec.ImageDigest); err != nil {
+			return err
+		}
 	}
 	if err := r.Status().Update(ctx, inv); err != nil {
 		return err
