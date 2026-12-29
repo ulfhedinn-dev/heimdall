@@ -307,6 +307,10 @@ func main() {
 		setupLog.Error(err, "unable to set up PodReconciler")
 		os.Exit(1)
 	}
+	if err := (&controller.SupersedeBackfill{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to set up SupersedeBackfill")
+		os.Exit(1)
+	}
 
 	// Image scan controller: scans each inventory record.
 	scanReconciler := &controller.ImageScanReconciler{
