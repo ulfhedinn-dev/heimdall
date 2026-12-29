@@ -243,10 +243,12 @@ const lastSeenWriteInterval = 5 * time.Minute
 
 func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool, legacy []heimdallv1alpha1.WorkloadRef, override string) error {
 	changed := false
+	reactivated := false
 	now := r.now()
 	if !inv.Status.Active {
 		inv.Status.Active = true
 		changed = true
+		reactivated = true
 		// Going from no pods to a pod starts a run; the gaps between runs give
 		// the observed cadence of periodic workloads.
 		sightings := make([]time.Time, 0, len(inv.Status.Sightings)+1)
@@ -317,7 +319,34 @@ func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdall
 	if !changed {
 		return nil
 	}
+	if reactivated {
+		// The image runs again (a rollback), so an earlier supersede no longer
+		// holds. Clear it before the status write: on failure the status stays
+		// inactive and the next reconcile retries.
+		if err := r.clearSuperseded(ctx, inv.Spec.ImageDigest); err != nil {
+			return err
+		}
+	}
 	return r.Status().Update(ctx, inv)
+}
+
+// clearSuperseded removes the supersede mark from the report of digest.
+func (r *PodReconciler) clearSuperseded(ctx context.Context, digest string) error {
+	if digest == "" {
+		return nil
+	}
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var report heimdallv1alpha1.VulnerabilityReport
+		if err := r.Get(ctx, types.NamespacedName{Name: reportNameForDigest(digest)}, &report); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if report.Spec.SupersededBy == "" && report.Spec.SupersededAt == nil {
+			return nil
+		}
+		report.Spec.SupersededBy = ""
+		report.Spec.SupersededAt = nil
+		return r.Update(ctx, &report)
+	})
 }
 
 func upsertPodRef(existing []heimdallv1alpha1.PodRef, ref heimdallv1alpha1.PodRef) []heimdallv1alpha1.PodRef {
@@ -544,6 +573,58 @@ func knownNamespaces(inv *heimdallv1alpha1.ImageInventory) map[string]struct{} {
 	return ns
 }
 
+// workloadKeys returns the real (non bare pod) workloads in refs, by kind,
+// namespace and name.
+func workloadKeys(m map[string]struct{}, refs ...heimdallv1alpha1.WorkloadRef) {
+	for _, w := range refs {
+		if w.Name == "" || isBarePod(w) {
+			continue
+		}
+		m[w.Kind+"/"+w.Namespace+"/"+w.Name] = struct{}{}
+	}
+}
+
+// sameUpgradePlace reports whether candidate can be the successor of old. When
+// both know the workloads that run them, they must share one: two unrelated
+// workloads in a namespace (an app and its worker, a canary and a stable) must
+// not supersede each other. The old side uses its owners, which outlive its
+// pods. The candidate side uses live workloads only. When either side has no
+// real workload (bare pods, legacy records) it falls back to a shared
+// namespace.
+func sameUpgradePlace(old, candidate *heimdallv1alpha1.ImageInventory, oldNS map[string]struct{}) bool {
+	oldW := map[string]struct{}{}
+	for _, o := range old.Status.Owners {
+		workloadKeys(oldW, o.WorkloadRef)
+	}
+	if old.Status.LastSeenWorkload != nil {
+		workloadKeys(oldW, *old.Status.LastSeenWorkload)
+	}
+	candW := map[string]struct{}{}
+	workloadKeys(candW, candidate.Spec.Workloads...)
+	if candidate.Status.LastSeenWorkload != nil {
+		workloadKeys(candW, *candidate.Status.LastSeenWorkload)
+	}
+	if len(oldW) > 0 && len(candW) > 0 {
+		for k := range oldW {
+			if _, ok := candW[k]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range candidate.Spec.Pods {
+		if _, ok := oldNS[p.Namespace]; ok {
+			return true
+		}
+	}
+	for _, w := range candidate.Spec.Workloads {
+		if _, ok := oldNS[w.Namespace]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // markSupersededIfUpgraded looks for another active ImageInventory with the
 // same image repository and, if found, records the upgrade on the
 // VulnerabilityReport for the now-inactive inventory. namespaces is where the
@@ -578,25 +659,7 @@ func markSupersededIn(ctx context.Context, c client.Client, inv *heimdallv1alpha
 		if !candidate.Status.Active {
 			continue
 		}
-		// Only accept a successor that shares at least one namespace context.
-		// The candidate side uses live pods and workloads only: its owners
-		// include past namespaces, which would loosen the guard.
-		shared := false
-		for _, p := range candidate.Spec.Pods {
-			if _, ok := activeNS[p.Namespace]; ok {
-				shared = true
-				break
-			}
-		}
-		if !shared {
-			for _, w := range candidate.Spec.Workloads {
-				if _, ok := activeNS[w.Namespace]; ok {
-					shared = true
-					break
-				}
-			}
-		}
-		if !shared {
+		if !sameUpgradePlace(inv, candidate, activeNS) {
 			continue
 		}
 		successorRef = candidate.Spec.ImageRef
@@ -621,7 +684,7 @@ func markSupersededIn(ctx context.Context, c client.Client, inv *heimdallv1alpha
 		return c.Update(ctx, &report)
 	}); retryErr != nil {
 		logger.Error(retryErr, "mark vuln report superseded", "report", reportName)
-		return true
+		return false
 	}
 	logger.Info("marked report superseded by upgrade", "report", reportName, "supersededBy", successorRef)
 	return true

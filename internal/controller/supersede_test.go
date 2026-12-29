@@ -78,7 +78,7 @@ func TestUnrelatedNamespaceDoesNotSupersede(t *testing.T) {
 
 func TestSupersedeBackfill(t *testing.T) {
 	ctx := context.Background()
-	mk := func(name, digest, tag string, active bool, ns string, historical bool) *heimdallv1alpha1.ImageInventory {
+	mk := func(name, digest, tag string, active bool, ns string, historical bool, wl string, state heimdallv1alpha1.InventoryState) *heimdallv1alpha1.ImageInventory {
 		inv := &heimdallv1alpha1.ImageInventory{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
 			Spec: heimdallv1alpha1.ImageInventorySpec{
@@ -86,11 +86,13 @@ func TestSupersedeBackfill(t *testing.T) {
 			},
 			Status: heimdallv1alpha1.ImageInventoryStatus{
 				Active: active,
-				Owners: []heimdallv1alpha1.OwnerRecord{{WorkloadRef: heimdallv1alpha1.WorkloadRef{Namespace: ns, Kind: "Deployment", Name: "app"}}},
+				State:  state,
+				Owners: []heimdallv1alpha1.OwnerRecord{{WorkloadRef: heimdallv1alpha1.WorkloadRef{Namespace: ns, Kind: "Deployment", Name: wl}}},
 			},
 		}
 		if active {
 			inv.Spec.Pods = []heimdallv1alpha1.PodRef{{Namespace: ns, Name: name}}
+			inv.Spec.Workloads = []heimdallv1alpha1.WorkloadRef{{Namespace: ns, Kind: "Deployment", Name: wl}}
 		}
 		if historical {
 			inv.Status.Conditions = []metav1.Condition{{Type: "Historical", Status: metav1.ConditionTrue}}
@@ -98,13 +100,17 @@ func TestSupersedeBackfill(t *testing.T) {
 		return inv
 	}
 	const digestC = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	const digestE = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	const digestF = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 	const digestD = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 	c := newClient(t,
-		mk("old", digestA, "v1", false, "apps", false),
-		mk("new", digestB, "v2", true, "apps", false),
-		mk("elsewhere", digestC, "v0", false, "other", false),
-		mk("hist", digestD, "v-1", false, "apps", true),
-		reportFor(digestA), reportFor(digestB), reportFor(digestC), reportFor(digestD),
+		mk("old", digestA, "v1", false, "apps", false, "app", heimdallv1alpha1.StateIdle),
+		mk("new", digestB, "v2", true, "apps", false, "app", heimdallv1alpha1.StateActive),
+		mk("elsewhere", digestC, "v0", false, "other", false, "app", heimdallv1alpha1.StateIdle),
+		mk("hist", digestD, "v-1", false, "apps", true, "app", heimdallv1alpha1.StateIdle),
+		mk("worker", digestE, "w1", false, "apps", false, "worker", heimdallv1alpha1.StateIdle),
+		mk("stale", digestF, "s1", false, "apps", false, "app", heimdallv1alpha1.StateStale),
+		reportFor(digestA), reportFor(digestB), reportFor(digestC), reportFor(digestD), reportFor(digestE), reportFor(digestF),
 	)
 	b := &SupersedeBackfill{Client: c}
 	for i := 0; i < 2; i++ { // second run must be a no-op
@@ -112,9 +118,31 @@ func TestSupersedeBackfill(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for digest, want := range map[string]string{digestA: "reg.example/app:v2", digestB: "", digestC: "", digestD: ""} {
+	for digest, want := range map[string]string{digestA: "reg.example/app:v2", digestB: "", digestC: "", digestD: "", digestE: "", digestF: ""} {
 		if got := supersededBy(t, c, digest); got != want {
 			t.Errorf("digest %s supersededBy = %q, want %q", digest[:12], got, want)
 		}
+	}
+}
+
+// TestRollbackClearsSupersede: v1 is superseded by v2, then the team rolls
+// back and v1 runs again. Its report must be live again, or its overdue
+// findings would never be alerted.
+func TestRollbackClearsSupersede(t *testing.T) {
+	ctx := context.Background()
+	c := runUpgrade(t, "apps", "apps")
+	if got := supersededBy(t, c, digestA); got == "" {
+		t.Fatal("precondition: v1 should be superseded")
+	}
+	r := &PodReconciler{Client: c, InventoryNamePrefix: "img-"}
+	back := versionPod("apps", "app-v1-again", "u3", "v1", digestA)
+	if err := c.Create(ctx, back); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(back)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := supersededBy(t, c, digestA); got != "" {
+		t.Fatalf("rolled-back image still superseded by %q", got)
 	}
 }

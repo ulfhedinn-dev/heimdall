@@ -14,7 +14,7 @@ import (
 // SupersedeBackfill runs once at startup and marks the reports of inventories
 // that were replaced by an upgrade before the deactivation path recorded it.
 // Those inventories never pass through deactivation again, so nothing else
-// would mark them. A candidate is not Active and not Historical, and has an
+// would mark them. A candidate is Idle and not Historical, and has an
 // Active inventory of the same image repository that shares a namespace with
 // one of its owners. Reports that are already superseded are left alone.
 type SupersedeBackfill struct {
@@ -47,7 +47,9 @@ func (b *SupersedeBackfill) Run(ctx context.Context) (int, error) {
 	found := 0
 	for i := range all.Items {
 		inv := &all.Items[i]
-		if inv.Status.Active || inv.Spec.ImageRepository == "" {
+		// Idle only: a Stale image has not been seen for a while, which does
+		// not show it was replaced, and silencing it would hide its exposure.
+		if inv.Status.Active || inv.Status.State != heimdallv1alpha1.StateIdle || inv.Spec.ImageRepository == "" {
 			continue
 		}
 		if meta.IsStatusConditionTrue(inv.Status.Conditions, "Historical") {
