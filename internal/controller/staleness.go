@@ -159,22 +159,38 @@ func (r *ImageScanReconciler) lastSeen(inv *heimdallv1alpha1.ImageInventory, now
 	return inv.Status.LastSeen.Time
 }
 
-// ownerInterval returns the schedule interval when the workload the image was
-// last seen in is a CronJob, and zero otherwise.
+// ownerInterval returns the schedule interval of the CronJob the image runs
+// in, and zero when there is none. The workload the image was last seen in is
+// tried first; when that is not a CronJob (the Job was garbage collected
+// before the CronJob could be read, so only the Job was recorded) the
+// CronJobs in status.owners are used, which also hold the name inferred from
+// the Job. With several, the longest interval wins, so a CronJob is never
+// closed early.
 func (r *ImageScanReconciler) ownerInterval(ctx context.Context, inv *heimdallv1alpha1.ImageInventory, now time.Time) time.Duration {
-	w := inv.Status.LastSeenWorkload
-	if w == nil || w.Kind != "CronJob" {
-		return 0
+	var cands []heimdallv1alpha1.WorkloadRef
+	if w := inv.Status.LastSeenWorkload; w != nil && w.Kind == "CronJob" {
+		cands = append(cands, *w)
 	}
-	var cj batchv1.CronJob
-	if err := r.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: w.Name}, &cj); err != nil {
-		return 0
+	for _, o := range inv.Status.Owners {
+		if o.Kind == "CronJob" {
+			cands = append(cands, o.WorkloadRef)
+		}
 	}
-	schedule := cj.Spec.Schedule
-	if cj.Spec.TimeZone != nil && *cj.Spec.TimeZone != "" {
-		schedule = "CRON_TZ=" + *cj.Spec.TimeZone + " " + schedule
+	var longest time.Duration
+	for _, w := range cands {
+		var cj batchv1.CronJob
+		if err := r.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: w.Name}, &cj); err != nil {
+			continue
+		}
+		schedule := cj.Spec.Schedule
+		if cj.Spec.TimeZone != nil && *cj.Spec.TimeZone != "" {
+			schedule = "CRON_TZ=" + *cj.Spec.TimeZone + " " + schedule
+		}
+		if d := staleness.ScheduleInterval(schedule, now); d > longest {
+			longest = d
+		}
 	}
-	return staleness.ScheduleInterval(schedule, now)
+	return longest
 }
 
 // findingsFor returns the SLA-relevant view of the image's stored report.

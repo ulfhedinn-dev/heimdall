@@ -88,6 +88,10 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	// has not yet been pulled will have an empty digest; we skip them for now
 	// — the controller will reconcile again when the status changes.
 	containers := ExtractContainers(&pod)
+	var fin *finishedPod
+	if isTerminal(&pod) {
+		fin = newFinishedPod(&pod, r.now())
+	}
 	var owner *heimdallv1alpha1.WorkloadRef
 	ownerResolved := false
 	ownerComplete := true
@@ -99,7 +103,7 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 			owner, ownerComplete = r.topOwner(ctx, &pod)
 			ownerResolved = true
 		}
-		if err := r.upsertInventory(ctx, &pod, c, owner, ownerComplete); err != nil {
+		if err := r.upsertInventory(ctx, &pod, c, owner, ownerComplete, fin); err != nil {
 			if apierrors.IsConflict(err) {
 				// Another writer (usually the scanner updating status) got
 				// there first; retry with fresh data.
@@ -193,7 +197,7 @@ func (r *PodReconciler) inventoryNameForDigest(digest string) string {
 	return r.InventoryNamePrefix + hex.EncodeToString(sum[:10])
 }
 
-func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c ContainerSpec, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool) error {
+func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c ContainerSpec, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool, fin *finishedPod) error {
 	name := r.inventoryNameForDigest(c.Digest)
 	inv := &heimdallv1alpha1.ImageInventory{}
 	inv.Name = name
@@ -207,6 +211,7 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 	}
 
 	var legacy []heimdallv1alpha1.WorkloadRef
+	wasTracked := false
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, inv, func() error {
 		if inv.Labels == nil {
 			inv.Labels = map[string]string{}
@@ -214,11 +219,20 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 		inv.Labels["heimdall.ulfhedinn.dev/digest-prefix"] = safeDigestLabel(c.Digest)
 		inv.Spec.ImageRef = c.Image
 		inv.Spec.ImageDigest = c.Digest
-		inv.Spec.Pods = upsertPodRef(inv.Spec.Pods, podRef)
 		inv.Spec.ImageRepository = imageRepository(c.Image)
+		legacy = inv.Spec.Workloads
+		if fin != nil {
+			// A finished pod no longer runs the image: it leaves spec.pods
+			// (and the workloads that only it explained) but is still a
+			// sighting, recorded below.
+			inv.Spec.Pods, wasTracked = removePodRef(inv.Spec.Pods, podRef)
+			inv.Spec.Workloads = pruneWorkloads(inv.Spec.Workloads, inv.Spec.Pods)
+			inv.Labels["heimdall.ulfhedinn.dev/image-repo"] = safeRepoLabel(inv.Spec.ImageRepository)
+			return nil
+		}
+		inv.Spec.Pods = upsertPodRef(inv.Spec.Pods, podRef)
 		// spec.workloads lists the top-level owners running the image now,
 		// not the Jobs and ReplicaSets under them.
-		legacy = inv.Spec.Workloads
 		if owner != nil && !isBarePod(*owner) {
 			inv.Spec.Workloads = upsertWorkloadRef(inv.Spec.Workloads, *owner)
 		}
@@ -228,6 +242,10 @@ func (r *PodReconciler) upsertInventory(ctx context.Context, pod *corev1.Pod, c 
 	})
 	if err != nil {
 		return fmt.Errorf("create/update ImageInventory %s: %w", name, err)
+	}
+
+	if fin != nil {
+		return r.ensureFinishedStatus(ctx, inv, owner, ownerComplete, legacy, pod.Annotations[staleness.OverrideAnnotation], fin, wasTracked)
 	}
 
 	// Status subresource: mark active, preserve scan counts, ensure Pending is
@@ -274,6 +292,44 @@ func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdall
 		inv.Status.LastSeen = &metav1.Time{Time: now}
 		changed = true
 	}
+	if r.recordOwners(inv, owner, ownerComplete, legacy, now) {
+		changed = true
+	}
+	if override != "" && override != inv.Status.StaleAfterOverride {
+		inv.Status.StaleAfterOverride = override
+		changed = true
+	}
+	if inv.Status.ScanResult == "" {
+		inv.Status.ScanResult = heimdallv1alpha1.ScanResultPending
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if reactivated {
+		// The image runs again (a rollback), so an earlier supersede no longer
+		// holds. Clear it before the status write: on failure the status stays
+		// inactive and the next reconcile retries.
+		if err := r.clearSuperseded(ctx, inv.Spec.ImageDigest); err != nil {
+			return err
+		}
+	}
+	if err := r.Status().Update(ctx, inv); err != nil {
+		return err
+	}
+	if reactivated {
+		// A CronJob's earlier image went Idle when its pod finished, before
+		// this run started with a newer one.
+		r.supersedePredecessors(ctx, inv)
+	}
+	return nil
+}
+
+// recordOwners updates lastSeenWorkload and status.owners from the owner of a
+// pod that was just seen, and carries over the workloads of an inventory from
+// before owners were kept. It reports whether the status changed.
+func (r *PodReconciler) recordOwners(inv *heimdallv1alpha1.ImageInventory, owner *heimdallv1alpha1.WorkloadRef, ownerComplete bool, legacy []heimdallv1alpha1.WorkloadRef, now time.Time) bool {
+	changed := false
 	// A less specific owner (the parent could not be read, for example because
 	// the Job was already garbage collected) must not replace a recorded one.
 	if owner != nil && !isBarePod(*owner) && (inv.Status.LastSeenWorkload == nil || (ownerComplete && *inv.Status.LastSeenWorkload != *owner)) {
@@ -308,26 +364,7 @@ func (r *PodReconciler) ensureInventoryStatus(ctx context.Context, inv *heimdall
 		inv.Spec.Workloads = saved
 		changed = changed || c
 	}
-	if override != "" && override != inv.Status.StaleAfterOverride {
-		inv.Status.StaleAfterOverride = override
-		changed = true
-	}
-	if inv.Status.ScanResult == "" {
-		inv.Status.ScanResult = heimdallv1alpha1.ScanResultPending
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	if reactivated {
-		// The image runs again (a rollback), so an earlier supersede no longer
-		// holds. Clear it before the status write: on failure the status stays
-		// inactive and the next reconcile retries.
-		if err := r.clearSuperseded(ctx, inv.Spec.ImageDigest); err != nil {
-			return err
-		}
-	}
-	return r.Status().Update(ctx, inv)
+	return changed
 }
 
 // clearSuperseded removes the supersede mark from the report of digest.
@@ -656,10 +693,14 @@ func markSupersededIn(ctx context.Context, c client.Client, inv *heimdallv1alpha
 		if candidate.Spec.ImageRepository != inv.Spec.ImageRepository {
 			continue
 		}
-		if !candidate.Status.Active {
-			continue
-		}
-		if !sameUpgradePlace(inv, candidate, activeNS) {
+		// A running image qualifies by place. One that is not running (a
+		// CronJob run that already finished) must have run after inv in a
+		// workload they share.
+		if candidate.Status.Active {
+			if !sameUpgradePlace(inv, candidate, activeNS) {
+				continue
+			}
+		} else if !ranAfterSameWorkload(inv, candidate) {
 			continue
 		}
 		successorRef = candidate.Spec.ImageRef
