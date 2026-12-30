@@ -159,7 +159,7 @@ Reports store at most 3000 findings, keeping the most severe, so they stay under
 
 An image's `status.state` comes from when it was last seen, not from pod deletion:
 
-- **Active**: a pod uses it.
+- **Active**: a running pod uses it. A pod that has finished (phase `Succeeded` or `Failed`) does not count, see [Jobs and CronJobs](#jobs-and-cronjobs).
 - **Idle**: no pod, but seen within the grace window. Scanned on the normal interval and counted in `heimdall_scans_total`, since it is expected to run again.
 - **Stale**: no pod for longer than the grace window. Still listed with its findings, rescanned every `--stale-scan-interval` (7d), and its scans are counted in `heimdall_stale_scans_total`, not `heimdall_scans_total`. Scan failures are still recorded on the inventory (`lastError`).
 
@@ -170,6 +170,14 @@ metadata:
   annotations:
     heimdall.ulfhedinn.dev/stale-after: 90d   # or 36h, or "never"
 ```
+
+### Jobs and CronJobs
+
+Kubernetes keeps finished Job pods around as job history, so Heimdall does not treat them as running. When a pod reaches `Succeeded` or `Failed` it is recorded as a sighting: `status.lastSeen` becomes the time the pod finished, the run is added to the sightings used for the observed cadence (once per run, not per reconcile), and the owner is kept in `status.owners` and `lastSeenWorkload`. Then the pod leaves `spec.pods`. Once no running pod is left the image is **Idle**, as if the pod had been deleted. Pending and Running pods (including ones whose containers restart) still count as running. Existing inventories held only by finished pods become Idle when those pods are next reconciled, which happens when the operator starts.
+
+- **CronJobs** stay Idle between runs. The grace window is the longest of `--stale-after`, `--grace-multiplier` times the CronJob's schedule interval, and the multiplier times the observed cadence, so a monthly CronJob is Idle (and keeps showing in the digest's overdue list) and only goes Stale after about two intervals without a run. The CronJob is found through the Job, and by the Job's name if the Job was already garbage collected.
+- **Upgrades.** When the next run uses a newer image of the same repository, the earlier image is marked superseded as soon as that run is seen, whether it is still running or already finished, and its findings stop being reported as overdue. The newer image has to share a workload (the CronJob) with the old one.
+- **One-off pods** (bare pods, or Jobs without a CronJob, with fewer than 3 runs) go Stale after `--stale-after`, counted from when they finished.
 
 **Age-out.** A stale image is marked historical (`Historical` condition; its series leave `heimdall_image_vulnerabilities`) after `--historical-after` (90d) unseen. Seeing it again restarts that timer. It is marked historical sooner if a fixable CRITICAL (`--sla-critical`, 7d) or HIGH (`--sla-high`, 30d) finding breached its SLA without the image being seen since the SLA timer started. `status.exposure.slaStartedAt` is never reset. Historical images stay as records and are not rescanned.
 
