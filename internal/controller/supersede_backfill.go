@@ -3,7 +3,9 @@ package controller
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -40,6 +42,11 @@ func (b *SupersedeBackfill) Start(ctx context.Context) error {
 
 // Run returns the number of inactive inventories that had a successor.
 func (b *SupersedeBackfill) Run(ctx context.Context) (int, error) {
+	if n, err := b.dropGonePods(ctx); err != nil {
+		return 0, err
+	} else if n > 0 {
+		log.FromContext(ctx).Info("dropped references to pods that no longer exist", "inventories", n)
+	}
 	var all heimdallv1alpha1.ImageInventoryList
 	if err := b.Client.List(ctx, &all); err != nil {
 		return 0, err
@@ -60,4 +67,47 @@ func (b *SupersedeBackfill) Run(ctx context.Context) (int, error) {
 		}
 	}
 	return found, nil
+}
+
+// dropGonePods removes pod references to pods that no longer exist. A pod
+// deleted while the operator was not watching never produced the delete event
+// that prunes its reference, and the image would stay Active for good. It
+// returns the number of inventories that were changed.
+func (b *SupersedeBackfill) dropGonePods(ctx context.Context) (int, error) {
+	var pods corev1.PodList
+	if err := b.Client.List(ctx, &pods); err != nil {
+		return 0, err
+	}
+	uids := make(map[types.UID]struct{}, len(pods.Items))
+	current := make(map[types.NamespacedName]string, len(pods.Items))
+	for i := range pods.Items {
+		uids[pods.Items[i].UID] = struct{}{}
+		current[client.ObjectKeyFromObject(&pods.Items[i])] = string(pods.Items[i].UID)
+	}
+	var all heimdallv1alpha1.ImageInventoryList
+	if err := b.Client.List(ctx, &all); err != nil {
+		return 0, err
+	}
+	r := &PodReconciler{Client: b.Client}
+	changed := 0
+	for i := range all.Items {
+		inv := &all.Items[i]
+		touched := false
+		for _, p := range inv.Spec.Pods {
+			if _, ok := uids[types.UID(p.UID)]; ok {
+				continue
+			}
+			key := types.NamespacedName{Namespace: p.Namespace, Name: p.Name}
+			// A pod re-created under the same name keeps its own reference.
+			uid := current[key] // empty when no pod has the name: removes the reference
+			if err := r.removePodFromInventory(ctx, inv.Name, key, uid); err != nil {
+				return changed, err
+			}
+			touched = true
+		}
+		if touched {
+			changed++
+		}
+	}
+	return changed, nil
 }

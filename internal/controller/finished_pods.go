@@ -183,11 +183,29 @@ func (r *PodReconciler) supersedePredecessors(ctx context.Context, inv *heimdall
 	}
 }
 
+// lastRun is when the image last started a run: its newest sighting, or
+// lastSeen for an inventory without any. Sightings are used first because the
+// scan reconciler refreshes lastSeen while an inventory still lists pods, which
+// can make an old image look newer than the one that replaced it.
+func lastRun(inv *heimdallv1alpha1.ImageInventory) time.Time {
+	var t time.Time
+	for _, s := range inv.Status.Sightings {
+		if s.After(t) {
+			t = s.Time
+		}
+	}
+	if t.IsZero() && inv.Status.LastSeen != nil {
+		t = inv.Status.LastSeen.Time
+	}
+	return t
+}
+
 // ranAfterSameWorkload reports whether candidate, which is not running, is the
 // image that ran after old in a workload both ran in. It needs a real shared
 // workload: a shared namespace is not enough without a running pod.
 func ranAfterSameWorkload(old, candidate *heimdallv1alpha1.ImageInventory) bool {
-	if old.Status.LastSeen == nil || candidate.Status.LastSeen == nil || !candidate.Status.LastSeen.After(old.Status.LastSeen.Time) {
+	oldRun, candRun := lastRun(old), lastRun(candidate)
+	if oldRun.IsZero() || candRun.IsZero() || !candRun.After(oldRun) {
 		return false
 	}
 	if candidate.Status.State == heimdallv1alpha1.StateStale || meta.IsStatusConditionTrue(candidate.Status.Conditions, "Historical") {
