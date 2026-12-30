@@ -181,6 +181,10 @@ sequenceDiagram
 deletion. Periodic workloads (CronJobs, batch runners) disappear between runs,
 so their images keep being scanned while they're Idle.
 
+Historical isn't a separate `status.state` value: a Historical image stays
+`Stale` and gets the `Historical` condition. The diagram draws it as its own
+state because it behaves like one (no rescans, out of the metrics).
+
 ```mermaid
 stateDiagram-v2
     [*] --> Active: first pod with this digest
@@ -188,7 +192,7 @@ stateDiagram-v2
     Idle --> Active: seen again
     Idle --> Stale: unseen longer than the grace window<br/>(stale-after 30d, or 2× CronJob interval /<br/>observed cadence, or annotation)
     Stale --> Active: seen again
-    Stale --> Historical: Stale for historical-after (90d),<br/>or a fixable CRITICAL/HIGH breached its SLA
+    Stale --> Historical: Stale for historical-after (90d),<br/>or a fixable CRITICAL/HIGH breached its SLA<br/>and the image wasn't seen since its SLA clock started
     Historical --> Active: seen again
     note right of Idle
         Scanned every scan-interval (1h).
