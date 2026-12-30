@@ -335,3 +335,65 @@ func TestFinishedPodOfRolledBackImageClearsSupersede(t *testing.T) {
 		t.Fatalf("image rolled back from: supersededBy = %q", got)
 	}
 }
+
+func ghostInventory(d, tag string, podName, podUID string, lastRun time.Time) *heimdallv1alpha1.ImageInventory {
+	return &heimdallv1alpha1.ImageInventory{
+		ObjectMeta: metav1.ObjectMeta{Name: (&PodReconciler{InventoryNamePrefix: "img-"}).inventoryNameForDigest(d)},
+		Spec: heimdallv1alpha1.ImageInventorySpec{ImageRef: "reg.example/app:" + tag, ImageRepository: "reg.example/app", ImageDigest: d,
+			Pods: []heimdallv1alpha1.PodRef{{Namespace: "ops", Name: podName, UID: podUID, ContainerName: "c", ContainerKind: "container"}}},
+		Status: heimdallv1alpha1.ImageInventoryStatus{Active: true, State: heimdallv1alpha1.StateActive,
+			LastSeen:         &metav1.Time{Time: clock0},
+			Sightings:        []metav1.Time{{Time: lastRun}},
+			Owners:           []heimdallv1alpha1.OwnerRecord{{WorkloadRef: heimdallv1alpha1.WorkloadRef{Kind: "CronJob", Name: "restore-test", Namespace: "ops"}}},
+			LastSeenWorkload: &heimdallv1alpha1.WorkloadRef{Kind: "CronJob", Name: "restore-test", Namespace: "ops"}},
+	}
+}
+
+// A pod deleted while the operator was down never sent the delete event, so
+// the inventory kept it. The startup pass drops it, and the sightings (not
+// the lastSeen both inventories got refreshed to) decide which run came last.
+func TestStartupDropsGonePodsAndSupersedesByRunOrder(t *testing.T) {
+	ctx := context.Background()
+	live := runPod("restore-test-3", "v3", digestC, corev1.PodRunning, clock0)
+	c := newClient(t, live,
+		ghostInventory(digestA, "v1", "restore-test-1-pod", "uid-restore-test-1", clock0.Add(-60*testDay)),
+		ghostInventory(digestB, "v2", "restore-test-2-pod", "uid-restore-test-2", clock0.Add(-30*testDay)),
+		reportFor(digestA), reportFor(digestB), reportFor(digestC))
+	for _, d := range []string{digestA, digestB} {
+		inv := invFor(t, c, d)
+		if err := c.Status().Update(ctx, &inv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := (&SupersedeBackfill{Client: c}).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{digestA, digestB} {
+		if inv := invFor(t, c, d); inv.Status.Active || len(inv.Spec.Pods) != 0 {
+			t.Fatalf("%s still held by a pod that does not exist: %+v", d, inv.Status)
+		}
+	}
+	// v1 ran before v2, so only v1 is superseded.
+	if got := supersededBy(t, c, digestA); got != "reg.example/app:v2" {
+		t.Fatalf("v1 supersededBy = %q, want v2", got)
+	}
+	if got := supersededBy(t, c, digestB); got != "" {
+		t.Fatalf("v2 supersededBy = %q, want none yet", got)
+	}
+}
+
+func TestStartupKeepsPodRecreatedUnderSameName(t *testing.T) {
+	ctx := context.Background()
+	live := versionPod("ops", "app-0", "new-uid", "v1", digestA)
+	live.Status.Phase = corev1.PodRunning
+	inv := ghostInventory(digestA, "v1", "app-0", "old-uid", clock0)
+	inv.Spec.Pods = append(inv.Spec.Pods, heimdallv1alpha1.PodRef{Namespace: "ops", Name: "app-0", UID: "new-uid", ContainerName: "c", ContainerKind: "container"})
+	c := newClient(t, live, inv, reportFor(digestA))
+	if _, err := (&SupersedeBackfill{Client: c}).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := invFor(t, c, digestA)
+	if !got.Status.Active || len(got.Spec.Pods) != 1 || got.Spec.Pods[0].UID != "new-uid" {
+		t.Fatalf("pods = %+v active=%v", got.Spec.Pods, got.Status.Active)
+	}
+}

@@ -111,6 +111,8 @@ func TestSupersedeBackfill(t *testing.T) {
 		mk("worker", digestE, "w1", false, "apps", false, "worker", heimdallv1alpha1.StateIdle),
 		mk("stale", digestF, "s1", false, "apps", false, "app", heimdallv1alpha1.StateStale),
 		reportFor(digestA), reportFor(digestB), reportFor(digestC), reportFor(digestD), reportFor(digestE), reportFor(digestF),
+		// The pod the "new" inventory lists is still there.
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "new"}},
 	)
 	b := &SupersedeBackfill{Client: c}
 	for i := 0; i < 2; i++ { // second run must be a no-op
