@@ -283,26 +283,22 @@ Besides the standard controller-runtime metrics:
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    pods["Pods<br/>(all namespaces)"] -- watch --> podc["Pod reconciler<br/>+ sweep"]
+    podc --> inv[("ImageInventory<br/>one per digest")]
+    inv --> scan["Scan reconciler<br/>one scan at a time"]
+    scan -- credentials --> reg["Registries<br/>pull secrets / ECR / GCR"]
+    scan -- scan --> trivy["Trivy library"]
+    scan -- assess --> ev["False-positive checks"]
+    scan --> rep[("VulnerabilityReport")]
+    scan -- new findings --> batch["Batcher"] --> slack["Slack"]
+    digest["Daily digest"] --> slack
+    ui["heimdall-ui<br/>(Cloudflare Access)"] -- reads --> rep
+    ui -- reviews --> vo[("VerdictOverride")] -- next scan --> scan
 ```
-   Pods (all namespaces)
-            │
-            ▼
-   ┌──────────────────────┐
-   │ Pod reconciler       │──▶ ImageInventory (one per digest)
-   │ containers → digests │
-   └──────────────────────┘
-            │
-            ▼
-   ┌──────────────────────┐     ┌───────────────┐
-   │ Scan reconciler      │────▶│ Credentials   │ pull secrets / ECR / GCR
-   │ interval, one scan   │     └───────────────┘
-   │ at a time + cooldown │     ┌───────────────┐
-   │                      │────▶│ Trivy library │──▶ VulnerabilityReport
-   │                      │     └───────────────┘
-   │                      │     ┌───────────────┐
-   │                      │────▶│ Slack webhook │ new findings only
-   └──────────────────────┘     └───────────────┘
-```
+
+See **[docs/architecture.md](docs/architecture.md)** for the full set of diagrams: system context, the operator's controllers and packages, a scan step by step, the image lifecycle, the UI review flow, and the release pipeline.
 
 ## Configuration (operator flags)
 
@@ -398,14 +394,16 @@ The same image tags and chart are then copied to the owner's Zot registry (`regi
 
 ```
 heimdall/
-├── cmd/operator/            # entrypoint
+├── cmd/operator/            # operator entrypoint
+├── cmd/ui/                  # UI entrypoint (optional, same image)
 ├── api/v1alpha1/            # CRD Go types + generated deepcopy
 ├── internal/
 │   ├── controller/          # Pod + ImageScan reconcilers, metrics
 │   ├── registry/            # Credential providers (pull secrets / ECR / GCR)
 │   ├── scanner/             # Scanner interface + Trivy implementation
 │   ├── evidence/            # False-positive rules: image + pod config search
-│   └── alert/               # Slack webhook alerter
+│   ├── alert/               # Slack alerts, batching, daily digest
+│   └── ui/                  # UI server: Access auth, views, review actions
 ├── chart/heimdall/          # Helm chart (CRDs generated from api/)
 ├── hack/                    # e2e test, CRD generation, smoke scan, Zot copy
 ├── Dockerfile               # Distroless, multi-arch
