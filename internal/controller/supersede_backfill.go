@@ -42,8 +42,9 @@ func (b *SupersedeBackfill) Start(ctx context.Context) error {
 
 // Run returns the number of inactive inventories that had a successor.
 func (b *SupersedeBackfill) Run(ctx context.Context) (int, error) {
-	if n, err := b.dropGonePods(ctx); err != nil {
-		return 0, err
+	n, err := b.dropGonePods(ctx)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "list pods and inventories to drop references to gone pods")
 	} else if n > 0 {
 		log.FromContext(ctx).Info("dropped references to pods that no longer exist", "inventories", n)
 	}
@@ -74,6 +75,13 @@ func (b *SupersedeBackfill) Run(ctx context.Context) (int, error) {
 // that prunes its reference, and the image would stay Active for good. It
 // returns the number of inventories that were changed.
 func (b *SupersedeBackfill) dropGonePods(ctx context.Context) (int, error) {
+	// Inventories first, then pods: every reference in the snapshot was added
+	// before the pod list, so a pod missing from it is really gone. The other
+	// order could drop the reference of a pod created in between.
+	var all heimdallv1alpha1.ImageInventoryList
+	if err := b.Client.List(ctx, &all); err != nil {
+		return 0, err
+	}
 	var pods corev1.PodList
 	if err := b.Client.List(ctx, &pods); err != nil {
 		return 0, err
@@ -84,16 +92,15 @@ func (b *SupersedeBackfill) dropGonePods(ctx context.Context) (int, error) {
 		uids[pods.Items[i].UID] = struct{}{}
 		current[client.ObjectKeyFromObject(&pods.Items[i])] = string(pods.Items[i].UID)
 	}
-	var all heimdallv1alpha1.ImageInventoryList
-	if err := b.Client.List(ctx, &all); err != nil {
-		return 0, err
-	}
 	r := &PodReconciler{Client: b.Client}
 	changed := 0
 	for i := range all.Items {
 		inv := &all.Items[i]
 		touched := false
 		for _, p := range inv.Spec.Pods {
+			if p.UID == "" {
+				continue // cannot tell it from a live pod; the pod reconciler sets it
+			}
 			if _, ok := uids[types.UID(p.UID)]; ok {
 				continue
 			}
@@ -101,7 +108,9 @@ func (b *SupersedeBackfill) dropGonePods(ctx context.Context) (int, error) {
 			// A pod re-created under the same name keeps its own reference.
 			uid := current[key] // empty when no pod has the name: removes the reference
 			if err := r.removePodFromInventory(ctx, inv.Name, key, uid); err != nil {
-				return changed, err
+				// Keep going: the supersede pass below must still run.
+				log.FromContext(ctx).Error(err, "drop reference to gone pod", "inventory", inv.Name, "pod", key.String())
+				continue
 			}
 			touched = true
 		}
