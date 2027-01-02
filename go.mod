@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/aquasecurity/trivy v0.77.0
-	github.com/aquasecurity/trivy-db v0.0.0-20261221094922-1d10bfc91358
+	github.com/aquasecurity/trivy-db v0.0.0-20261229125002-8a064435ed27
 	github.com/aws/aws-sdk-go-v2/config v1.34.3
 	github.com/aws/aws-sdk-go-v2/service/ecr v1.72.3
 	github.com/golang-jwt/jwt/v5 v5.4.0
@@ -20,6 +20,7 @@ require (
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
+	k8s.io/utils v0.0.0-20260626114624-be93311217bd
 	modernc.org/sqlite v1.64.0
 	sigs.k8s.io/controller-runtime v0.25.3
 )
@@ -387,7 +388,6 @@ require (
 	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad // indirect
 	k8s.io/kubectl v0.37.2 // indirect
-	k8s.io/utils v0.0.0-20260626114624-be93311217bd // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
